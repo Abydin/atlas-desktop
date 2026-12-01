@@ -3477,10 +3477,12 @@ def build_parser():
     sp.add_argument("--from-view", type=int, default=None, dest="from_view",
                      help="if coords were read off a screenshot shrunk to this width, scale up")
 
-    sp = sub.add_parser("type", help="type text at the current focus. NATIVE APPS ONLY -- "
-                                      "does NOT reach browser web inputs (confirmed live: "
-                                      "synthetic keystrokes never put a character into a "
-                                      "focused Arc web input). Use `fill` for web content")
+    sp = sub.add_parser("type", help="type text at the current OS focus with real keystrokes. "
+                                      "Works in native apps. In web pages it reaches a field "
+                                      "that is already focused (confirmed on Dia: input, "
+                                      "textarea, password, contenteditable), but on Arc it "
+                                      "did not put characters into a focused web input. "
+                                      "`fill` is the more reliable choice for web content")
     sp.add_argument("--text", required=True)
     sp.add_argument("--enter", action="store_true", help="press return after typing")
 

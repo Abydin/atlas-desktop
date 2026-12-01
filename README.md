@@ -198,8 +198,15 @@ add one then.
 
 - macOS only.
 - The web layer needs a Chromium-based browser with Apple Events JavaScript
-  execution enabled; it does not currently support Safari or Firefox.
-- `type` is native-apps only; it does not reliably reach web `<input>`
-  fields (use `fill` for those, see the CLI's own `--help` text for why).
+  execution enabled (it calls `execute javascript` on the active tab); it
+  does not currently support Safari or Firefox. Tested on Arc and Dia, not on
+  Chrome or Brave.
+- `type` sends real keystrokes to whatever has OS focus, so it reaches web
+  fields too once the field is focused (for example by running
+  `element.focus()` through the page first). Tested on Dia: a text input, a
+  textarea, a password field and a contenteditable all received the text.
+  In earlier testing on Arc, it did not put characters into a focused web
+  input. `fill` sets the value through the page and is the more reliable
+  choice for web forms either way.
 - `screenshot`/`click-xy` is a fallback, not the primary way to find things,
   by design: it has no notion of "the button named X," only pixels.
