@@ -2,9 +2,11 @@
 """
 desktop -- universal macOS desktop-control CLI for Atlas.
 
-Drives ANY app (Finder, System Settings, VS Code, Notes, native dialogs, Arc's
-own chrome) by element NAME via the Accessibility (AX) tree, plus reads INSIDE
-a web page's DOM in Arc via `execute javascript`. Native-first, vision-fallback:
+Drives ANY app (Finder, System Settings, VS Code, Notes, native dialogs, a
+browser's own chrome) by element NAME via the Accessibility (AX) tree, plus
+reads INSIDE a web page's DOM in a browser tab (Chromium family via
+`execute javascript`, Safari via `do JavaScript`, Firefox via Marionette; see
+BROWSERS below). Native-first, vision-fallback:
 `find`/`dom` give exact coordinates from the app/page itself, so `screenshot`
 + eyeballing pixels is the LAST resort, not the default.
 
@@ -19,7 +21,8 @@ SUBCOMMANDS
   find        --role R [--name N] [--limit L] [--app A] [--window-index I]
                                                 query the AX tree: name, value, x/y, w/h, center
   dom         [--app Arc] [--selector CSS] [--limit L]
-                                                query the ACTIVE TAB's web page DOM (Arc only);
+                                                query the ACTIVE TAB's web page DOM (any
+                                                supported browser, see BROWSERS);
                                                 absolute coords are browser-zoom-normalized;
                                                 default selector now also catches cards/options
   fill        SELECTOR VALUE [--name N] [--index K] [--enter] [--app Arc]
@@ -37,7 +40,7 @@ SUBCOMMANDS
                                                 clicks are ignored by these widgets)
   set-select  ...                              DEPRECATED alias for `select`, one release only
   click       --role R --name N [--index K] [--app A] [--double] [--right]
-              | --selector CSS [--name N] [--index K] [--app Arc]
+              | --selector CSS [--name N] [--index K] [--app Arc|Chrome|Safari|...]
                                                 native AX mode: find then AXPress that element.
                                                 web mode (--selector): dispatched JS click first,
                                                 escalates to a REAL click if state didn't change
@@ -50,6 +53,16 @@ SUBCOMMANDS
   scroll      --direction up|down [--amount N] approximate scroll (arrow-key presses)
   wait        --role R --name N [--timeout S] [--click] [--app A]
                                                 poll locally until element appears
+  serve       [--stop] [--idle-timeout S] [--allow-privileged]
+                                                OPT-IN agent on a private AF_UNIX socket; then
+                                                `desktop --via-agent <command>` runs a command
+                                                in it (see README, "Persistent agent")
+  setup       [--apply] [--yes B] [--browser B] [--no-probe]
+                                                readiness report for the machine and each browser;
+                                                dry run unless --apply, asks per browser, backs up
+                                                first, never changes macOS permissions
+  (web commands also take --engine applescript|cdp|auto; CDP = DevTools port
+   127.0.0.1:9222 or ATLAS_CDP_PORT, see README)
   macro       '<json array of actions>'        run a stop-on-failure action sequence
   screenshot  [outpath] [--display auto|N] [--app A]
                                                 FALLBACK: full-screen capture, downsampled;
@@ -57,6 +70,30 @@ SUBCOMMANDS
                                                 cursor compositing is always on (screencapture's
                                                 -C flag, hardcoded, not a CLI flag of this tool),
                                                 always reports its live point numerically too
+
+BROWSERS (web layer: dom, fill, select, click --selector, wait --dom, calibrate)
+  --app / --browser takes: Arc, Dia, Google Chrome (chrome), Brave Browser
+  (brave), Microsoft Edge (edge), Vivaldi, Opera, Chromium, Safari, Firefox,
+  Zen, or a bundle id. Family is auto-detected:
+    chromium  AppleScript `execute <tab> javascript` (Arc, Dia, Chrome, Brave,
+              Edge, Vivaldi, Opera, Chromium). Needs the browser's
+              View > Developer > Allow JavaScript from Apple Events.
+    safari    AppleScript `do JavaScript ... in current tab of front window`.
+              Needs Safari's Develop > Allow JavaScript from Apple Events.
+              A missing setting returns an error naming it.
+    firefox   Marionette over TCP 127.0.0.1:2828 (override the port with env
+              ATLAS_MARIONETTE_PORT). Start Firefox with
+              /Applications/Firefox.app/Contents/MacOS/firefox -marionette
+              That port is unauthenticated, so before sending anything the
+              listener is checked (one process, loopback only, your uid, the
+              Firefox/Zen app binary) and refused otherwise.
+  --window-id W / --tab-id T pin the target (Chromium family: tab id plus
+  window id; Safari: window id) instead of "front window's active tab", which
+  is ambiguous when a browser opens a link in a new window. The JSON output
+  carries a `browserTarget` object saying which window/tab was acted on.
+  Verified live: Arc, Dia, Firefox (dom, fill, select). Chrome and Safari
+  returned their "setting is off" errors on the verification Mac; Brave, Edge,
+  Vivaldi, Opera, Chromium and Zen were not tested. See README.
 
 Every subcommand prints JSON to stdout and exits non-zero with a clear
 "error" field on failure (also on stdout, so `python3 -c` one-liners and
@@ -67,7 +104,7 @@ HONEST LIMITATIONS
     NATIVE UI: Finder, System Settings, VS Code chrome, Notes, native dialogs,
     and a browser's OWN chrome (Arc's tab bar, sidebar, URL bar). It is NOT
     reliable for the content INSIDE a web page rendered by a browser -- that's
-    what `dom` is for (Arc only, via `execute javascript` on the active tab).
+    what `dom` is for (via the browser adapters described under BROWSERS).
   - `dom`'s absolute screen coordinates are DERIVED, not independently
     verified by an actual click (see compute_dom_absolute() below for the
     exact formula and its assumption). Cross-check with `find`/`windows`
@@ -83,7 +120,7 @@ HONEST LIMITATIONS
     until dismissed. Use `select` instead, it sets the value via JS and
     never opens the native popup. If a popup does get stuck open (e.g. a
     prior manual click), `execute javascript` calls auto-retry once after
-    sending Escape (see JS_EXEC_TIMEOUT_SECONDS / _arc_execute_js()).
+    sending Escape (see JS_EXEC_TIMEOUT_SECONDS / browser_execute_js()).
   - `scroll` has no real scroll-wheel event available from cliclick 5.1 (it
     was checked: no such command exists). It approximates by sending repeated
     arrow-key presses via System Events, which scrolls most content but is
@@ -97,69 +134,57 @@ find / dom (read-only) are safe to run concurrently. focus / click / click-xy
 / type / key / scroll / wait --click / macro all steal focus or inject input.
 """
 
-import argparse
-import json
 import os
+import sys
+
+# `desktop --via-agent ...` only talks to a running agent, so it skips building
+# the parsers and the platform backend (about 40 ms) and goes straight to the
+# socket. Everything else falls through to the normal start-up below.
+if __name__ == "__main__" and len(sys.argv) > 2 and sys.argv[1] == "--via-agent":
+    _here = os.path.dirname(os.path.abspath(__file__))
+    if os.path.isdir(os.path.join(_here, "src", "atlas_desktop")):
+        sys.path.insert(0, os.path.join(_here, "src"))
+    from atlas_desktop import agent as _fast_agent
+    _fast_agent.run_client(sys.argv[2:])
+
+import argparse
+import contextlib
+import io
+import json
+import math
 import re
 import shutil
+import socket
 import subprocess
-import sys
 import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-AX_JS = os.path.join(HERE, "_ax.js")
-KEY_JS = os.path.join(HERE, "_key.js")
 
+# The platform backends live in the atlas_desktop package. Prefer the source
+# tree next to this script (so a checkout run as ./desktop uses its own code),
+# otherwise whatever atlas_desktop is installed (pipx).
+if os.path.isdir(os.path.join(HERE, "src", "atlas_desktop")):
+    sys.path.insert(0, os.path.join(HERE, "src"))
+from atlas_desktop.platform import get_platform, PlatformNotSupported  # noqa: E402
+from atlas_desktop import cdp as _cdp  # noqa: E402
+from atlas_desktop import listener as _listener  # noqa: E402
+from atlas_desktop import session as _session  # noqa: E402
+from atlas_desktop import agent as _agent  # noqa: E402
 
-def _resolve_cliclick():
-    """PATH first (covers both Homebrew prefixes and anything else on
-    PATH), then the two well-known Homebrew install locations directly
-    (Apple Silicon /opt/homebrew, Intel /usr/local) in case cliclick was
-    installed but this shell's PATH doesn't include brew's bin dir yet.
-    Falls back to the Apple Silicon path so the resulting error message
-    ("cliclick not found at ...") still names a real, useful location.
-    """
-    found = shutil.which("cliclick")
-    if found:
-        return found
-    for candidate in ("/opt/homebrew/bin/cliclick", "/usr/local/bin/cliclick"):
-        if os.access(candidate, os.X_OK):
-            return candidate
-    return "/opt/homebrew/bin/cliclick"
-
-
-CLICLICK = _resolve_cliclick()
+PLATFORM = get_platform()
 CALIBRATION_FILE = os.path.join(HERE, ".calibration.json")
 
-# Substrings macOS's Accessibility-permission-denied errors are known to
-# contain, from `osascript`/System Events. Checked case-insensitively
-# against stderr so run_jxa_ax/run_jxa_key can tell "AX permission missing"
-# apart from any other osascript failure and say so in plain language
-# instead of surfacing a bare AppleEvent error number.
-_AX_DENIED_MARKERS = (
-    "not authorized to send apple events",
-    "not allowed assistive access",
-    "is not allowed to send keystrokes",
-    "-1743",
-    "(1002)",
-)
+# The Accessibility-permission text and its detector live in the macOS
+# backend; these names stay here because callers and tests use them.
+if PLATFORM.name == "macos":
+    from atlas_desktop.platform.macos import AX_PERMISSION_HELP  # noqa: E402
+    from atlas_desktop.platform.macos import is_ax_permission_denied as _is_ax_permission_denied  # noqa: E402
+else:
+    AX_PERMISSION_HELP = ""
 
-AX_PERMISSION_HELP = (
-    "Accessibility permission is not granted to this terminal app. Every "
-    "native-layer command (windows/find/click/type/key/scroll/...) needs "
-    "it, and without it the AX tree reads empty and clicks silently do "
-    "nothing. Fix: System Settings > Privacy & Security > Accessibility, "
-    "enable the terminal app you're running this from (Terminal, iTerm2, "
-    "VS Code, etc.). If it's already listed and checked, remove it and "
-    "re-add it, macOS sometimes needs that after an app or OS update. "
-    "Then re-run this command."
-)
-
-
-def _is_ax_permission_denied(stderr_text):
-    lowered = (stderr_text or "").lower()
-    return any(marker in lowered for marker in _AX_DENIED_MARKERS)
+    def _is_ax_permission_denied(stderr_text):
+        return False
 
 # Widened for Bug #5 (additive only -- every prior match is still matched):
 # platform cards / react-select options were absent from the default `dom`
@@ -172,7 +197,7 @@ DEFAULT_DOM_SELECTOR = ("a,button,input,textarea,select,[role=button],[onclick],
 # under a second; this only matters when something is genuinely stuck, most
 # commonly a native <select>/<option> popup left open (macOS's native popup
 # menu runs outside the page's JS event loop and blocks it until dismissed).
-# See _arc_execute_js()'s auto-Escape-and-retry-once behavior below.
+# See browser_execute_js()'s auto-Escape-and-retry-once behavior below.
 JS_EXEC_TIMEOUT_SECONDS = 8
 
 # Best-effort guess for Arc's top-chrome height in points, used only until a
@@ -196,87 +221,50 @@ DEFAULT_TOP_CHROME_GUESS = 52
 # low-level helpers
 # ---------------------------------------------------------------------------
 
+# True only while the persistent agent is running a command for a client.
+# Waits are then capped at _agent.AGENT_MAX_WAIT so one request cannot hold the
+# agent's single runner for an unbounded time.
+_IN_AGENT = {"active": False}
+
+
+def wait_seconds(raw):
+    """A wait or timeout in seconds, validated: a real number, finite, not
+    negative. Under the agent it is also capped at AGENT_MAX_WAIT. Raises
+    ValueError otherwise (json.loads accepts Infinity and NaN, and argparse's
+    float() accepts inf and nan)."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError("a timeout must be a number of seconds")
+    v = float(raw)
+    if not math.isfinite(v) or v < 0:
+        raise ValueError("a timeout must be a finite number of seconds, not negative")
+    return min(v, _agent.AGENT_MAX_WAIT) if _IN_AGENT["active"] else v
+
+
+def seconds_arg(text):
+    """argparse type for timeouts: float, but never nan, inf or negative."""
+    try:
+        return wait_seconds(float(text))
+    except ValueError as e:
+        raise argparse.ArgumentTypeError("%s: %r" % (e, text))
+
+
 def die(msg, code=1):
     print(json.dumps({"error": msg}))
     sys.exit(code)
 
 
 def run_jxa_ax(command, args):
-    """Call _ax.js: -> parsed dict.
-
-    AX-permission denial can surface two ways: osascript itself exits
-    non-zero (rare, top-level uncaught exception), or _ax.js's own
-    try/catch swallows it and returns a normal-looking {"error": "..."}
-    on stdout (the common case, since most _ax.js calls wrap the actual
-    AX access). Both are checked and rewritten to AX_PERMISSION_HELP so
-    the caller gets an actionable fix instead of a bare AppleEvent error
-    number (the whole point of this check, an empty AX tree with no
-    explanation is the worst first-run experience there is).
-    """
-    proc = subprocess.run(
-        ["osascript", "-l", "JavaScript", AX_JS, command, json.dumps(args)],
-        capture_output=True, text=True,
-    )
-    if proc.returncode != 0:
-        stderr = (proc.stderr or "").strip()
-        if _is_ax_permission_denied(stderr):
-            return {"error": AX_PERMISSION_HELP, "detail": stderr}
-        return {"error": "osascript failed: " + stderr}
-    try:
-        out = json.loads(proc.stdout.strip())
-    except ValueError:
-        return {"error": "could not parse AX output: " + proc.stdout[:300]}
-    if isinstance(out, dict) and _is_ax_permission_denied(out.get("error", "")):
-        return {"error": AX_PERMISSION_HELP, "detail": out.get("error")}
-    return out
+    """Native-tree query (macOS: _ax.js under osascript). See
+    MacOSPlatform.native_query for the permission-denied handling."""
+    return PLATFORM.native_query(command, args)
 
 
 def run_jxa_key(key, mods):
-    args = {"key": key}
-    args.update(mods)
-    proc = subprocess.run(
-        ["osascript", "-l", "JavaScript", KEY_JS, json.dumps(args)],
-        capture_output=True, text=True,
-    )
-    if proc.returncode != 0:
-        stderr = (proc.stderr or "").strip()
-        if _is_ax_permission_denied(stderr):
-            return {"error": AX_PERMISSION_HELP, "detail": stderr}
-        return {"error": "osascript failed: " + stderr}
-    try:
-        out = json.loads(proc.stdout.strip())
-    except ValueError:
-        return {"error": "could not parse key output: " + proc.stdout[:300]}
-    if isinstance(out, dict) and _is_ax_permission_denied(out.get("error", "")):
-        return {"error": AX_PERMISSION_HELP, "detail": out.get("error")}
-    return out
-
-
-def cliclick(*cmds):
-    if not os.access(CLICLICK, os.X_OK):
-        return {"error": "cliclick not found at " + CLICLICK + " (brew install cliclick)"}
-    proc = subprocess.run([CLICLICK] + list(cmds), capture_output=True, text=True)
-    if proc.returncode != 0:
-        return {"error": "cliclick failed: " + (proc.stderr or "").strip()}
-    return {"ok": True}
+    return PLATFORM.key(key, mods)
 
 
 def _cliclick_cursor_position():
-    """Live cursor point (screen points, quartz/AX space), via cliclick's
-    own `p:.` (print-position, no move). None on any failure -- never guess
-    a stale/zero point."""
-    if not os.access(CLICLICK, os.X_OK):
-        return None
-    proc = subprocess.run([CLICLICK, "p:."], capture_output=True, text=True)
-    if proc.returncode != 0:
-        return None
-    parts = proc.stdout.strip().split(",")
-    if len(parts) != 2:
-        return None
-    try:
-        return {"x": int(parts[0]), "y": int(parts[1])}
-    except ValueError:
-        return None
+    return PLATFORM.cursor_position()
 
 
 def screen_width_points(display_index=None):
@@ -290,10 +278,7 @@ def screen_width_points(display_index=None):
     numbering) is a best-effort lookup into NSScreen.screens, see the
     caveat on that ordering in cmd_screenshot / README.
     """
-    ax_args = {}
-    if display_index:
-        ax_args["index"] = display_index - 1  # screencapture -D is 1-based
-    info = run_jxa_ax("screen", ax_args)
+    info = PLATFORM.screen_width_points(display_index)
     if "error" in info or "widthPoints" not in info:
         die("could not query screen width for --from-view scaling: " + str(info.get("error", info)))
     return info["widthPoints"]
@@ -330,6 +315,25 @@ def _is_app_running(app_name):
     if not isinstance(apps, list):
         return False
     return any(a.get("name") == app_name for a in apps)
+
+
+def _browser_running_for_applescript(name):
+    """True if the browser process exists. AppleScript STARTS an app it is told
+    to talk to when that app is not running (with the default profile), so every
+    AppleScript route to a browser must check this first. pgrep is the fast
+    path; the app list is the fallback so a process-name mismatch cannot
+    produce a false 'not running'."""
+    try:
+        if subprocess.run(["pgrep", "-x", name], capture_output=True, timeout=3).returncode == 0:
+            return True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return _is_app_running(name)
+
+
+def _not_running_message(name):
+    return ("%s is not running. The AppleScript route will not start it, because AppleScript "
+            "would launch it with your default profile. Start it yourself, then retry." % name)
 
 
 # Belt-and-suspenders guard for Fix #1: this NEVER changes which numbers get
@@ -580,31 +584,28 @@ def get_left_chrome(browser, ax_frame, win_metrics, cli_override, display_index=
 # ---------------------------------------------------------------------------
 
 def cmd_list_apps(args):
-    out = run_jxa_ax("list-apps", {})
+    out = PLATFORM.list_apps()
     print(json.dumps(out))
     if isinstance(out, dict) and "error" in out:
         sys.exit(1)
 
 
 def cmd_focus(args):
-    out = run_jxa_ax("activate", {"app": args.app})
+    out = PLATFORM.focus_app(args.app)
     print(json.dumps(out))
     if "error" in out:
         sys.exit(1)
 
 
 def cmd_windows(args):
-    out = run_jxa_ax("windows", {"app": args.app})
+    out = PLATFORM.windows_of(args.app)
     print(json.dumps(out))
     if "error" in out:
         sys.exit(1)
 
 
 def cmd_find(args):
-    out = run_jxa_ax("find", {
-        "app": args.app, "role": args.role, "name": args.name,
-        "limit": args.limit, "windowIndex": args.window_index,
-    })
+    out = PLATFORM.find_elements(args.app, args.role, args.name, args.limit, args.window_index)
     print(json.dumps(out))
     if "error" in out:
         sys.exit(1)
@@ -614,31 +615,406 @@ def cmd_find(args):
 # dom: query the active tab's web page in Arc via `execute javascript`
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Browser adapters: ONE chokepoint (browser_execute_js) runs page JS in the
+# active tab of any supported browser. The family is auto-detected from the
+# app name (or bundle id):
+#
+#   chromium  Arc, Dia, Google Chrome, Brave Browser, Microsoft Edge, Vivaldi,
+#             Opera, Chromium. AppleScript `execute <tab> javascript "..."`.
+#   safari    Safari. AppleScript `do JavaScript "..." in <tab>`.
+#   firefox   Firefox (and Zen, same Gecko remote protocol). Apple Events
+#             cannot run page JS there, so this speaks Marionette (TCP
+#             127.0.0.1:2828, length-prefixed JSON) to a Firefox that was
+#             started with `-marionette`.
+#
+# Both Apple-Events families are gated by a per-browser setting; the failure
+# is detected and turned into an error naming the exact menu item.
+# ---------------------------------------------------------------------------
+
+BROWSER_TABLE = {
+    # canonical app name: (family, bundle id)
+    "Arc": ("chromium", "company.thebrowser.Browser"),
+    "Dia": ("chromium", "company.thebrowser.dia"),
+    "Google Chrome": ("chromium", "com.google.Chrome"),
+    "Brave Browser": ("chromium", "com.brave.Browser"),
+    "Microsoft Edge": ("chromium", "com.microsoft.edgemac"),
+    "Vivaldi": ("chromium", "com.vivaldi.Vivaldi"),
+    "Opera": ("chromium", "com.operasoftware.Opera"),
+    "Chromium": ("chromium", "org.chromium.Chromium"),
+    "Safari": ("safari", "com.apple.Safari"),
+    "Firefox": ("firefox", "org.mozilla.firefox"),
+    "Zen": ("firefox", "app.zen-browser.zen"),
+}
+
+# Short, case-insensitive spellings accepted by --app / --browser.
+BROWSER_ALIASES = {
+    "chrome": "Google Chrome", "google-chrome": "Google Chrome", "googlechrome": "Google Chrome",
+    "brave": "Brave Browser", "edge": "Microsoft Edge", "msedge": "Microsoft Edge",
+    "zen browser": "Zen",
+}
+
+# Chromium-family apps that spell the execute command as
+# `tell front window's active tab to execute javascript`. The other
+# Chromium apps use `execute active tab of front window javascript`. Both
+# forms parse to the same sdef command (verified on Dia); the split just
+# keeps each app on the form it documents.
+_CHROMIUM_TELL_FORM = ("Arc", "Dia")
+
+MARIONETTE_HOST = "127.0.0.1"
+MARIONETTE_DEFAULT_PORT = 2828
+
+# Optional explicit target for Chromium-family/Safari browsers, set from
+# --window-id/--tab-id. Empty means "front window's active tab".
+_JS_TARGET = {"window_id": None, "tab_id": None}
+
+
+# Which engine runs page JavaScript. "auto" means: AppleScript for the
+# Chromium family and Safari on macOS, CDP for the Chromium family elsewhere,
+# Marionette for Firefox and Zen. --engine cdp forces CDP for the Chromium
+# family on any OS.
+ENGINES = ("auto", "applescript", "cdp")
+_ENGINE = {"name": "auto"}
+
+
+def set_engine(name):
+    _ENGINE["name"] = name or "auto"
+
+
+def engine_for(family):
+    """The engine that will run page JS for a browser family, or raise
+    ValueError saying why none can."""
+    want = _ENGINE["name"]
+    if family == "firefox":
+        if want == "cdp":
+            raise ValueError("Firefox and Zen have no CDP engine here: use Marionette (start the "
+                             "browser with -marionette)")
+        return "marionette"
+    if family == "safari":
+        if want == "cdp":
+            raise ValueError("Safari has no DevTools protocol: use the AppleScript engine")
+        if PLATFORM.name != "macos":
+            raise ValueError("Safari's web layer is macOS only (it needs AppleScript)")
+        return "applescript"
+    if want == "applescript":
+        if PLATFORM.name != "macos":
+            raise ValueError("the AppleScript engine is macOS only: use --engine cdp")
+        return "applescript"
+    if want == "cdp" or PLATFORM.name != "macos":
+        return "cdp"
+    return "applescript"
+
+
+def set_js_target(window_id=None, tab_id=None):
+    _JS_TARGET["window_id"] = window_id or None
+    _JS_TARGET["tab_id"] = tab_id or None
+
+
+def default_browser():
+    """Default browser for macOS web commands: DESKTOP_BROWSER env var, else Arc."""
+    return (os.environ.get("DESKTOP_BROWSER") or "").strip() or "Arc"
+
+
+def resolve_browser(name):
+    """Map an --app value (name, alias or bundle id) to (canonical_name, family).
+    An unknown name is treated as chromium (the original behavior) so
+    forks like a renamed Arc build keep working."""
+    raw = (name or default_browser()).strip()
+    low = raw.lower()
+    for canon, (family, bundle) in BROWSER_TABLE.items():
+        if low == canon.lower() or low == bundle.lower():
+            return canon, family
+    if low in BROWSER_ALIASES:
+        canon = BROWSER_ALIASES[low]
+        return canon, BROWSER_TABLE[canon][0]
+    return raw, "chromium"
+
+
 def _osascript_string_literal(js):
     """Escape text for embedding inside an AppleScript double-quoted string."""
     return js.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _arc_execute_js(js, browser="Arc", _allow_retry=True):
+_JS_SETTING_HINTS = {
+    "chromium": "Turn on View > Developer > Allow JavaScript from Apple Events in %s, then retry.",
+    "safari": ("Turn on Develop > Allow JavaScript from Apple Events in Safari "
+               "(enable the Develop menu under Settings > Advanced first if it is missing), "
+               "then retry."),
+}
+
+
+def _js_setting_error(browser, family, stderr_text):
+    """Return a clear error string if stderr says Apple-Events JS is switched
+    off, else None. Same style as the Accessibility-denied error."""
+    low = (stderr_text or "").lower()
+    if "enable-applescript-javascript" in low:
+        safe = browser.replace('"', "")
+        return ("%s was started without the Apple-Events JavaScript flag, so the web layer "
+                "cannot run page code. Quit %s and relaunch with "
+                "`open -na \"%s\" --args --enable-applescript-javascript`." % (browser, browser, safe))
+    if "allow javascript from apple events" not in low:
+        return None
+    hint = _JS_SETTING_HINTS[family]
+    if "%s" in hint:
+        hint = hint % browser
+    return ("%s has Apple-Events JavaScript switched off, so the web layer cannot run page "
+            "code. %s" % (browser, hint))
+
+
+def _applescript_target_ref(browser, family):
+    """AppleScript expression for the tab to run JS in."""
+    wid, tid = _JS_TARGET["window_id"], _JS_TARGET["tab_id"]
+    w = _osascript_string_literal(wid) if wid else None
+    t = _osascript_string_literal(tid) if tid else None
+    if family == "safari":
+        if t:
+            raise ValueError("Safari tabs have no stable id: use --window-id only")
+        if w:
+            return "current tab of window id %s" % (w if w.isdigit() else '"%s"' % w)
+        return "current tab of front window"
+    if w and t:
+        return 'tab id "%s" of window id "%s"' % (t, w)
+    if w:
+        return 'active tab of window id "%s"' % w
+    if t:
+        wid_found = _find_window_of_tab(browser, tid)
+        if not wid_found:
+            raise ValueError("no open tab with id %s in %s" % (tid, browser))
+        return 'tab id "%s" of window id "%s"' % (t, _osascript_string_literal(wid_found))
+    return "active tab of front window"
+
+
+def _find_window_of_tab(browser, tab_id):
+    if not _browser_running_for_applescript(browser):
+        return None
+    script = (
+        'tell application "%s"\n'
+        'repeat with w in windows\n'
+        'repeat with t in tabs of w\n'
+        'if (id of t as text) is "%s" then return (id of w as text)\n'
+        'end repeat\nend repeat\nreturn ""\nend tell'
+    ) % (_osascript_string_literal(browser), _osascript_string_literal(tab_id))
+    proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True,
+                          timeout=JS_EXEC_TIMEOUT_SECONDS * 4)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _build_applescript_js(browser, family, js):
+    """The exact AppleScript for running `js` (pure function, unit-tested)."""
+    literal = _osascript_string_literal(js)
+    app = _osascript_string_literal(browser)
+    ref = _applescript_target_ref(browser, family)
+    if family == "safari":
+        return 'tell application "%s" to do JavaScript "%s" in %s' % (app, literal, ref)
+    explicit = bool(_JS_TARGET["window_id"] or _JS_TARGET["tab_id"])
+    if browser in _CHROMIUM_TELL_FORM and not explicit:
+        return ('tell application "%s" to tell front window\'s active tab to execute javascript "%s"'
+                % (app, literal))
+    return 'tell application "%s" to execute %s javascript "%s"' % (
+        app, ("(%s)" % ref) if explicit else ref, literal)
+
+
+def _marionette_port():
+    try:
+        return int(os.environ.get("ATLAS_MARIONETTE_PORT", MARIONETTE_DEFAULT_PORT))
+    except ValueError:
+        return MARIONETTE_DEFAULT_PORT
+
+
+_MARIONETTE_MAX_MESSAGE = _cdp.MAX_MESSAGE  # 16 MiB, same cap as CDP
+
+
+def _marionette_recv(sock):
+    """Read one length-prefixed JSON message: `<len>:<json>`."""
+    head = b""
+    while not head.endswith(b":"):
+        ch = sock.recv(1)
+        if not ch:
+            raise ConnectionError("Marionette closed the connection")
+        head += ch
+        if len(head) > 12:
+            raise ValueError("bad Marionette framing: %r" % head)
+    need = int(head[:-1])
+    if need < 0 or need > _MARIONETTE_MAX_MESSAGE:
+        raise ValueError("Marionette message too large (%d bytes, limit %d)" % (need, _MARIONETTE_MAX_MESSAGE))
+    body = b""
+    while len(body) < need:
+        chunk = sock.recv(need - len(body))
+        if not chunk:
+            raise ConnectionError("Marionette closed the connection mid-message")
+        body += chunk
+    return json.loads(body.decode("utf-8"))
+
+
+def _marionette_send(sock, msg_id, command, params):
+    body = json.dumps([0, msg_id, command, params]).encode("utf-8")
+    sock.sendall(str(len(body)).encode("ascii") + b":" + body)
+    while True:
+        msg = _marionette_recv(sock)
+        if isinstance(msg, list) and len(msg) == 4 and msg[0] == 1 and msg[1] == msg_id:
+            if msg[2]:
+                err = msg[2]
+                raise RuntimeError("%s: %s" % (err.get("error", "error"), err.get("message", "")))
+            return msg[3]
+
+
+# Marionette is an UNAUTHENTICATED local control port (by Firefox's design):
+# any local process can drive the browser through it. So before anything is
+# sent, the listener on the port is checked: exactly one process, bound to
+# loopback only, owned by this uid, whose executable is the Firefox/Zen app
+# binary. Anything else is refused and NOTHING is sent. Connections go to
+# the literal 127.0.0.1, never a hostname.
+_FIREFOX_BINARIES = ("firefox", "firefox-bin", "zen")
+
+_MARIONETTE_NOT_LISTENING = (
+    "Firefox is not listening for Marionette on 127.0.0.1:%d. Start it with "
+    "/Applications/Firefox.app/Contents/MacOS/firefox -marionette (quit any "
+    "already-running Firefox first), then retry.")
+
+
+_FF_BAD_BINARY = "refusing: the listener on port %d is not the Firefox/Zen app binary (%s)"
+
+# pid of the process _marionette_verify_listener last accepted; the connect
+# step confirms the socket it dialled belongs to that same pid.
+_MARIONETTE_VERIFIED = {"pid": None}
+
+
+def _firefox_exe_allowed(exe):
+    return (os.path.basename(exe).lower() in _FIREFOX_BINARIES
+            and _listener.mac_app_binary_ok(exe))
+
+
+def _marionette_inspect(port):
+    return _listener.inspect_listener(
+        port, _firefox_exe_allowed, _MARIONETTE_NOT_LISTENING % port, _FF_BAD_BINARY,
+        run=subprocess.run)
+
+
+def _marionette_verify_listener(port):
+    """Return None when the listener on `port` is Firefox/Zen bound ONLY to
+    127.0.0.1:<port>, owned by the current user, else an error string (send
+    nothing). Remembers the verified pid for the post-connect peer check."""
+    problem, pid = _marionette_inspect(port)
+    _MARIONETTE_VERIFIED["pid"] = None if problem else pid
+    return problem
+
+
+# One Marionette session per process: a session's JS sandbox is per-session,
+# so state a later call needs (calibrate's overlay result on window.__atlas_cal)
+# only survives if every call in this run reuses the same connection. The
+# session is deleted (WebDriver:DeleteSession) and the socket closed on any
+# error and when the process exits (main()'s finally).
+_MARIONETTE_CONN = {"sock": None, "port": None, "next_id": 1}
+
+
+def _marionette_close():
+    sock = _MARIONETTE_CONN["sock"]
+    if sock is not None:
+        try:
+            _marionette_command(sock, "WebDriver:DeleteSession", {})
+        except (OSError, ValueError, RuntimeError):
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+    _MARIONETTE_CONN.update(sock=None, port=None, next_id=1)
+
+
+def _marionette_connect(port):
+    if _MARIONETTE_CONN["sock"] is not None and _MARIONETTE_CONN["port"] == port:
+        return _MARIONETTE_CONN["sock"]
+    _marionette_close()
+    _MARIONETTE_VERIFIED["pid"] = None
+    problem = _marionette_verify_listener(port)
+    if problem:
+        raise PermissionError(problem)
+    sock = socket.create_connection((MARIONETTE_HOST, port), timeout=JS_EXEC_TIMEOUT_SECONDS)
+    sock.settimeout(JS_EXEC_TIMEOUT_SECONDS)
+    # Confirm the socket we dialled is the process that was verified. A None
+    # pid here can only happen when the verifier was replaced (tests).
+    pid = _MARIONETTE_VERIFIED["pid"]
+    if pid is not None:
+        problem = _listener.peer_problem(sock, port, pid)
+        if problem:
+            sock.close()
+            raise PermissionError(problem)
+    _MARIONETTE_CONN.update(sock=sock, port=port, next_id=1)
+    try:
+        _marionette_recv(sock)  # handshake: {"applicationType":"gecko","marionetteProtocol":3}
+        _marionette_command(sock, "WebDriver:NewSession", {})
+    except (OSError, ValueError, RuntimeError):
+        _marionette_close()
+        raise
+    return sock
+
+
+def _marionette_command(sock, command, params):
+    msg_id = _MARIONETTE_CONN["next_id"]
+    _MARIONETTE_CONN["next_id"] = msg_id + 1
+    return _marionette_send(sock, msg_id, command, params)
+
+
+def _marionette_execute(js, port=None):
+    """Run `js` (an expression) through Marionette. Returns (ok, out, err)
+    where `out` mimics what Apple Events return so callers parse it the same
+    way: a JSON string literal for strings, JSON for other values, and
+    `missing value` for null/undefined. Error text never includes the script
+    (it may carry a fill value)."""
+    port = port or _marionette_port()
+    try:
+        sock = _marionette_connect(port)
+    except PermissionError as e:
+        return False, "", str(e)
+    except (OSError, ValueError, RuntimeError):
+        return False, "", _MARIONETTE_NOT_LISTENING % port
+    try:
+        result = _marionette_command(sock, "WebDriver:ExecuteScript",
+                                     {"script": "return eval(%s);" % json.dumps(js), "args": []})
+        value = result.get("value") if isinstance(result, dict) else result
+        if value is None:
+            return True, "missing value", ""
+        return True, json.dumps(value), ""
+    except RuntimeError as e:
+        _marionette_close()
+        return False, "", "Marionette script error (%s)" % str(e).split(":", 1)[0]
+    except (OSError, ValueError):
+        _marionette_close()
+        return False, "", "Marionette connection error"
+
+
+def browser_execute_js(js, browser=None, _allow_retry=True):
     """
     Run `js` in the active tab's page context, return (ok, raw_stdout, stderr).
+    Dispatches on the browser family (see the adapter notes above).
 
     Bounded by JS_EXEC_TIMEOUT_SECONDS. A native macOS popup menu (most
     commonly an open <select>/<option> dropdown, but also e.g. a native
     autofill suggestion list) runs OUTSIDE the page's JS event loop and
-    BLOCKS it entirely while open -- `execute javascript` hangs until the
+    BLOCKS it entirely while open -- the Apple-Events call hangs until the
     popup is dismissed. System Events keystrokes, unlike page JS, are
     OS-level and still get delivered while the page is jammed, so on a
     timeout this sends Escape (dismisses any open native popup/menu without
     touching the mouse) and retries ONCE. A second timeout after the retry
     is reported as a real error rather than looping forever.
     """
-    literal = _osascript_string_literal(js)
-    browser_literal = _osascript_string_literal(browser)
-    script = (
-        'tell application "%s" to tell front window\'s active tab to execute javascript "%s"'
-        % (browser_literal, literal)
-    )
+    browser, family = resolve_browser(browser)
+    try:
+        engine = engine_for(family)
+    except ValueError as e:
+        return False, "", str(e)
+    if engine == "marionette":
+        return _marionette_execute(js)
+    if engine == "cdp":
+        # --window-id has no CDP meaning (targets are tabs); --tab-id is the
+        # CDP target id.
+        return _cdp.execute(js, target_id=_JS_TARGET["tab_id"])
+    try:
+        script = _build_applescript_js(browser, family, js)
+    except ValueError as e:
+        return False, "", str(e)
+    if not _browser_running_for_applescript(browser):
+        return False, "", _not_running_message(browser)
     try:
         proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True,
                                timeout=JS_EXEC_TIMEOUT_SECONDS)
@@ -646,14 +1022,96 @@ def _arc_execute_js(js, browser="Arc", _allow_retry=True):
         if _allow_retry:
             run_jxa_key("escape", {})
             time.sleep(0.3)
-            return _arc_execute_js(js, browser, _allow_retry=False)
+            return browser_execute_js(js, browser, _allow_retry=False)
         return False, "", ("execute javascript timed out after %ss, twice in a row (sent Escape "
                             "and retried once already) -- likely a native popup that Escape could "
                             "not clear, or a genuinely hung page" % JS_EXEC_TIMEOUT_SECONDS)
+    if proc.returncode != 0:
+        hint = _js_setting_error(browser, family, proc.stderr)
+        if hint:
+            return False, "", hint
     return proc.returncode == 0, proc.stdout.strip(), proc.stderr.strip()
 
 
-def _arc_window_geometry(browser="Arc"):
+def _arc_execute_js(js, browser=None, _allow_retry=True):
+    """Backward-compatible alias for browser_execute_js (the name predates
+    multi-browser support)."""
+    return browser_execute_js(js, browser, _allow_retry)
+
+
+def browser_target_info(browser):
+    """Which window/tab the web layer is acting on, for inclusion in JSON
+    output. Chromium family reports window/tab ids (the explicit ones when
+    --window-id/--tab-id were given, else whatever the front window's active
+    tab is right now) plus URL and title; Safari reports the front window id
+    and URL/title; Firefox reports URL/title of the Marionette-selected tab."""
+    name, family = resolve_browser(browser)
+    info = {"browser": name, "family": family,
+            "explicit": bool(_JS_TARGET["window_id"] or _JS_TARGET["tab_id"])}
+    if family == "chromium" and engine_for(family) == "cdp":
+        info["engine"] = "cdp"
+        try:
+            pages = _cdp.list_pages(_cdp.port_from_env())
+            tid = _JS_TARGET["tab_id"]
+            page = next((p for p in pages if p.get("id") == tid), None) if tid else (pages[0] if pages else None)
+            if page:
+                info.update({"tabId": page.get("id"), "url": page.get("url"), "title": page.get("title")})
+        except PermissionError as e:  # listener not verified: nothing was sent
+            info["error"] = str(e)
+        except Exception as e:  # reporting must never break the command
+            info["error"] = "could not read the DevTools target list (%s)" % type(e).__name__
+        return info
+    if family in ("chromium", "safari") and not _browser_running_for_applescript(name):
+        info["error"] = _not_running_message(name)
+        return info
+    if family == "chromium":
+        wid, tid = _JS_TARGET["window_id"], _JS_TARGET["tab_id"]
+        if tid and not wid:
+            wid = _find_window_of_tab(name, tid)
+        if wid and tid:
+            ref = 'tab id "%s" of window id "%s"' % (_osascript_string_literal(tid), _osascript_string_literal(wid))
+            win_expr = '"%s"' % _osascript_string_literal(wid)
+        elif wid:
+            ref = 'active tab of window id "%s"' % _osascript_string_literal(wid)
+            win_expr = '"%s"' % _osascript_string_literal(wid)
+        else:
+            ref = "active tab of front window"
+            win_expr = "(id of front window as text)"
+        script = ('tell application "%s" to return %s & "|" & (id of %s as text) & "|" & '
+                  '(URL of %s) & "|" & (title of %s)'
+                  % (_osascript_string_literal(name), win_expr, ref, ref, ref))
+        try:
+            proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True,
+                                  timeout=JS_EXEC_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            return info
+        if proc.returncode == 0:
+            parts = proc.stdout.strip().split("|", 3)
+            if len(parts) == 4:
+                info.update({"windowId": parts[0], "tabId": parts[1], "url": parts[2], "title": parts[3]})
+        return info
+    ok, out, _err = browser_execute_js("JSON.stringify({u:location.href,t:document.title})", name)
+    if ok and out and out != "missing value":
+        try:
+            meta = _parse_js_json(out)
+            info.update({"url": meta.get("u"), "title": meta.get("t")})
+        except ValueError:
+            pass
+    return info
+
+
+def attach_target(out, browser):
+    """Add a `browserTarget` key to a command's JSON output (best effort)."""
+    if isinstance(out, dict):
+        try:
+            out["browserTarget"] = browser_target_info(browser)
+        except Exception as e:  # never let reporting break the command
+            out["browserTarget"] = {"error": str(e)}
+    return out
+
+
+def _arc_window_geometry(browser=None):
+    browser = browser or default_browser()
     win = run_jxa_ax("windows", {"app": browser})
     if "error" in win or not win.get("windows"):
         return None
@@ -1129,6 +1587,7 @@ def warn_if_uncalibrated(app, top_calibrated, top_source, top_stale,
 
 def cmd_dom(args):
     out = dom_query(args.app, args.selector, args.limit, args.top_chrome, args.left_chrome)
+    attach_target(out, args.app)
     print(json.dumps(out))
     warn_if_uncalibrated(
         args.app,
@@ -1262,7 +1721,7 @@ def real_click_verified(browser, rect, verify_fn):
     run_jxa_ax("activate", {"app": browser})
     time.sleep(0.12)
 
-    click_out = cliclick("c:%d,%d" % (abs_x, abs_y))
+    click_out = PLATFORM.click_xy(abs_x, abs_y)
     if "error" in click_out:
         return {"ok": False, "verified": False, "verifiedBy": None, "method": "real-click",
                 "coords": coords, "reason": "cliclick-failed", "detail": click_out["error"],
@@ -2055,6 +2514,7 @@ def cmd_set_select(args):
 
 def cmd_select(args):
     out = set_select(args.app, args.selector, args.name, args.index, args.value, args.retries)
+    attach_target(out, args.app)
     print(json.dumps(out))
     if out.get("status") != "ok":
         sys.exit(1)
@@ -2233,7 +2693,7 @@ def _escalate_fill_to_human(browser, value, label, current_value, validation_err
             # doubled/appended).
             run_jxa_key("a", {"cmd": True})
             run_jxa_key("delete", {})
-            cliclick("t:%s" % value)
+            PLATFORM.type_text(value)
             run_jxa_key("return", {})
             time.sleep(0.15)
 
@@ -2270,7 +2730,7 @@ def _escalate_fill_to_human(browser, value, label, current_value, validation_err
     }
 
     if await_human_secs:
-        deadline = time.time() + await_human_secs
+        deadline = time.time() + wait_seconds(await_human_secs)
         while time.time() < deadline:
             time.sleep(1.0)
             ok3, out3, _err3 = _arc_execute_js(_fill_read_js(), browser)
@@ -2414,6 +2874,7 @@ def cmd_fill(args):
     out = fill(args.app, args.selector, args.name, args.index, args.value,
                press_enter=args.enter, verify=not args.no_verify,
                await_human_secs=args.await_human)
+    attach_target(out, args.app)
     print(json.dumps(out))
     if not out.get("ok"):
         sys.exit(1)
@@ -2431,8 +2892,7 @@ def click_xy(x, y, double=False, right=False, from_view=None):
         sw = screen_width_points()
         x = int(round(x * sw / from_view))
         y = int(round(y * sw / from_view))
-    cmd = "dc" if double else ("rc" if right else "c")
-    out = cliclick("%s:%d,%d" % (cmd, x, y))
+    out = PLATFORM.click_xy(x, y, double=double, right=right)
     out["x"] = x
     out["y"] = y
     # Off-window guard. `dom` reports viewport-relative rects, so an element
@@ -2501,7 +2961,7 @@ def ax_press(role, name, index, app):
     disabled elements), that's an expected failure, the caller should fall
     back to coordinate-click when this returns an error.
     """
-    return run_jxa_ax("press", {"app": app, "role": role, "name": name, "index": index})
+    return PLATFORM.press_element(app, role, name, index)
 
 
 # ---------------------------------------------------------------------------
@@ -2675,7 +3135,9 @@ def click_web(browser, selector, name, index):
 
 def cmd_click(args):
     if args.selector:
-        out = click_web(args.app or "Arc", args.selector, args.name, args.index)
+        browser = args.app or default_browser()
+        out = click_web(browser, args.selector, args.name, args.index)
+        attach_target(out, browser)
         print(json.dumps(out))
         if not out.get("ok"):
             sys.exit(1)
@@ -2729,7 +3191,7 @@ def cmd_type(args):
             out["enterResult"] = run_jxa_key("return", {})
         print(json.dumps(out))
         return
-    out = cliclick("t:%s" % args.text)
+    out = PLATFORM.type_text(args.text)
     if args.enter and "error" not in out:
         key_out = run_jxa_key("return", {})
         out["enterResult"] = key_out
@@ -2749,27 +3211,16 @@ def cmd_key(args):
 
 
 def cmd_scroll(args):
-    # cliclick 5.1 has no scroll-wheel command (checked: no "s:"/scroll
-    # command exists in its help output). Approximate with repeated arrow-key
-    # presses via System Events -- scrolls most content views but is not a
-    # true wheel-delta event; some web widgets that specifically listen for
-    # wheel events may not respond. amount = number of key presses, not lines.
+    # macOS: arrow-key presses, not a wheel event, see MacOSPlatform.scroll.
+    # amount = number of key presses, not lines.
     if args.amount < 0:
         die("scroll --amount must be >= 0, got %d" % args.amount)
     if args.amount == 0:
         print(json.dumps({"ok": True, "presses": 0, "direction": args.direction, "noop": True}))
         return
-    key = "down" if args.direction == "down" else "up"
-    results = []
-    for _ in range(args.amount):
-        results.append(run_jxa_key(key, {}))
-        time.sleep(0.02)
-    errored = [r for r in results if "error" in r]
-    out = {"ok": len(errored) == 0, "presses": len(results), "direction": args.direction}
-    if errored:
-        out["error"] = errored[0]["error"]
+    out = PLATFORM.scroll(args.direction, args.amount)
     print(json.dumps(out))
-    if errored:
+    if "error" in out:
         sys.exit(1)
 
 
@@ -2778,13 +3229,17 @@ def cmd_wait(args):
         cmd_wait_dom(args)
         return
 
-    deadline = time.time() + args.timeout
+    deadline = time.time() + wait_seconds(args.timeout)
     last_err = None
     while time.time() < deadline:
         el, err = find_one(args.role, args.name, args.index, args.app)
         if el:
             out = {"ok": True, "found": True, "element": el}
             if args.click:
+                bad = _session.check_for_input(PLATFORM.name)
+                if bad:
+                    print(json.dumps(bad))
+                    sys.exit(1)
                 click_out = click_xy(el["cx"], el["cy"])
                 out["clickResult"] = click_out
                 if "error" in click_out:
@@ -2803,7 +3258,7 @@ def cmd_wait(args):
 
 def cmd_wait_dom(args):
     """
-    Poll the Arc DOM (not the AX tree) every ~0.5s until an element matches.
+    Poll the browser DOM (not the AX tree) every ~0.5s until an element matches.
     For JS-rendered content (React/Svelte/etc. lazy-mounted buttons) that
     the Accessibility tree can't see because it hasn't been walked/exposed
     yet, or is a plain <div onclick> with no AX role at all.
@@ -2813,8 +3268,8 @@ def cmd_wait_dom(args):
     substring of the element's visible text. This mirrors AX `wait`'s
     role/name shape so callers don't have to learn a second vocabulary.
     """
-    browser = args.app or "Arc"
-    deadline = time.time() + args.timeout
+    browser = args.app or default_browser()
+    deadline = time.time() + wait_seconds(args.timeout)
     last_result = None
     while time.time() < deadline:
         result = dom_query(browser, DEFAULT_DOM_SELECTOR, 300, args.top_chrome, args.left_chrome)
@@ -2830,6 +3285,10 @@ def cmd_wait_dom(args):
             if tag_match and name_match:
                 out = {"ok": True, "found": True, "element": el, "mode": "dom"}
                 if args.click and el.get("x") is not None:
+                    bad = _session.check_for_input(PLATFORM.name)
+                    if bad:
+                        print(json.dumps(bad))
+                        sys.exit(1)
                     click_out = click_xy(el["x"], el["y"])
                     out["clickResult"] = click_out
                     if "error" in click_out:
@@ -2876,7 +3335,7 @@ def _run_macro_action_inner(action):
         text = action["text"]
         if text == "":
             return {"ok": True, "noop": True}
-        out = cliclick("t:%s" % text)
+        out = PLATFORM.type_text(text)
         if action.get("enter") and "error" not in out:
             out["enterResult"] = run_jxa_key("return", {})
         return out
@@ -2887,8 +3346,8 @@ def _run_macro_action_inner(action):
         })
     if kind == "wait":
         if action.get("dom"):
-            browser = action.get("app") or "Arc"
-            deadline = time.time() + action.get("timeout", 10)
+            browser = action.get("app") or default_browser()
+            deadline = time.time() + wait_seconds(action.get("timeout", 10))
             role_wanted = (action.get("role") or "any").lower()
             name_wanted = (action.get("name") or "").lower()
             while time.time() < deadline:
@@ -2905,7 +3364,7 @@ def _run_macro_action_inner(action):
                 time.sleep(0.5)
             return {"error": "dom wait timed out for role=%s name=%s"
                               % (action.get("role"), action.get("name"))}
-        deadline = time.time() + action.get("timeout", 10)
+        deadline = time.time() + wait_seconds(action.get("timeout", 10))
         while time.time() < deadline:
             el, err = find_one(action["role"], action["name"], action.get("index", 0),
                                 action.get("app"))
@@ -2928,9 +3387,57 @@ def run_macro_action(action):
     past cmd_macro's `if "error" in out` check.
     """
     try:
+        kind = action.get("action") if isinstance(action, dict) else None
+        if PLATFORM.name != "windows" and (kind in ("click", "click-xy", "type", "key")
+                                           or (kind == "wait" and action.get("click"))):
+            # a macro can run for minutes: the screen may lock between steps
+            bad = _session.check_for_input(PLATFORM.name)
+            if bad:
+                return bad
         return _run_macro_action_inner(action)
     except Exception as e:
         return {"error": "malformed action: %s (action was: %s)" % (e, json.dumps(action))}
+
+
+def _tty_confirm(question):
+    """Ask a yes/no question of a live human. False, without asking, unless
+    stdin AND stdout are both terminals: a process driving this tool with
+    pipes cannot answer for the user."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    sys.stderr.write(question + " [y/N] ")
+    sys.stderr.flush()
+    return sys.stdin.readline().strip().lower() in ("y", "yes")
+
+
+def cmd_setup(args):
+    """Read-only readiness report; applies a per-browser fix only with --apply
+    and explicit consent. See atlas_desktop/setup_cmd.py."""
+    from atlas_desktop import setup_cmd
+
+    def applescript_probe(name, family):
+        set_engine("applescript")
+        set_js_target(None, None)
+        try:
+            # no Escape-and-retry: a probe must not send keystrokes
+            return browser_execute_js("1+1", name, _allow_retry=False)
+        finally:
+            set_engine("auto")
+
+    env = setup_cmd.Env(PLATFORM, applescript_probe=applescript_probe,
+                        is_running=_browser_running_for_applescript,
+                        cdp_probe=lambda: _cdp.execute("1+1"),
+                        marionette_probe=lambda: _marionette_execute("1+1"))
+    only = set(resolve_browser(b)[0].lower() for b in args.browser) if args.browser else None
+    try:
+        setup_cmd.validate_profile(args.profile)
+    except ValueError as e:
+        die(str(e), 2)
+    out = setup_cmd.run_setup(
+        env, only=only, probe=not args.no_probe, apply=args.apply,
+        yes=[resolve_browser(b)[0] for b in args.yes],
+        confirm=_tty_confirm, profile=args.profile, tmpdir=tempfile.gettempdir())
+    print(json.dumps(out))
 
 
 def cmd_macro(args):
@@ -2956,12 +3463,39 @@ def cmd_macro(args):
 # screenshot: vision fallback
 # ---------------------------------------------------------------------------
 
+def _private_default_scratchpad():
+    """Default screenshot directory: per-user, mode 0700, and refused if some
+    other user owns it. A fixed name in a shared temp dir lets another local
+    user pre-create it (or a symlink) and read or redirect the captures."""
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    name = "desktop-cli-scratchpad" if uid is None else "desktop-cli-scratchpad-%d" % uid
+    path = os.path.join(tempfile.gettempdir(), name)
+    if uid is None:  # Windows: the temp dir is already per-user
+        return path
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    st = os.lstat(path)
+    if os.path.islink(path) or st.st_uid != uid:
+        raise SystemExit("refusing scratch dir %s: it is a symlink or not owned by you "
+                         "(set ATLAS_SCRATCHPAD to a directory of your own)" % path)
+    os.chmod(path, 0o700)
+    return path
+
+
 def cmd_screenshot(args):
-    scratchpad_default = os.path.join(tempfile.gettempdir(), "desktop-cli-scratchpad")
-    scratchpad = os.environ.get("ATLAS_SCRATCHPAD", scratchpad_default)
+    scratchpad = os.environ.get("ATLAS_SCRATCHPAD") or _private_default_scratchpad()
     ts = int(time.time())
     out_path = args.outpath or os.path.join(scratchpad, "shot_%d.jpg" % ts)
-    raw_png = "/tmp/desktop_shot_raw_%d.png" % ts
+    if _IN_AGENT["active"]:
+        # Whoever holds the agent token must not choose where this process
+        # writes: an image under the private scratchpad only.
+        root = os.path.realpath(_private_default_scratchpad())
+        target = os.path.realpath(out_path if os.path.isabs(out_path) else os.path.join(os.getcwd(), out_path))
+        try:
+            inside = os.path.commonpath([root, target]) == root and target != root
+        except ValueError:  # different drives on Windows
+            inside = False
+        if not inside:
+            die("through the agent a screenshot can only be written under %s" % root)
 
     # A bare filename (no directory component) makes os.path.dirname return
     # "", which os.makedirs("") used to raise on -- fall back to "." (the
@@ -2991,29 +3525,12 @@ def cmd_screenshot(args):
         except (TypeError, ValueError):
             die("--display must be 'auto' or an integer, got %r" % args.display)
 
-    # Pin the capture to ONE display (-D, 1-based). Without -D, screencapture
-    # on a multi-display setup stitches ALL displays into a single image,
-    # which silently breaks --from-view scaling (click_xy's screen width
-    # query is single-display). -C composites the live cursor into the
-    # capture (see the open item in the rebuild spec about verifying this
-    # on this macOS -- cursor position is ALSO reported numerically below
-    # regardless, so a caller isn't dependent on the composite working).
-    cap = subprocess.run(["/usr/sbin/screencapture", "-x", "-C", "-D", str(resolved_display), raw_png],
-                          capture_output=True, text=True)
-    if cap.returncode != 0:
-        die("screencapture failed: " + cap.stderr.strip())
-
-    sip = subprocess.run(
-        ["/usr/bin/sips", "-Z", "1600", "-s", "format", "jpeg", "-s", "formatOptions", "60",
-         raw_png, "--out", out_path],
-        capture_output=True, text=True,
-    )
-    try:
-        os.remove(raw_png)
-    except OSError:
-        pass
-    if sip.returncode != 0:
-        die("sips downsample failed: " + sip.stderr.strip())
+    # The backend pins the capture to ONE display (macOS: screencapture -D,
+    # 1-based; without it a multi-display setup is stitched into one image
+    # that silently breaks --from-view scaling) and composites the cursor.
+    cap = PLATFORM.screenshot(out_path, resolved_display)
+    if "error" in cap:
+        die(cap["error"])
 
     out = {"ok": True, "path": out_path, "viewWidth": 1600, "display": resolved_display,
            "cursor": _cliclick_cursor_position()}
@@ -3166,12 +3683,20 @@ def _open_calibration_tab_http(browser, url=CALIBRATION_FALLBACK_URL):
     directly, confirmed live as error -1708) reach it correctly without any
     extra tab-by-index bookkeeping. Needs network. Returns (ok, error).
     """
+    browser, family = resolve_browser(browser)
+    if family == "firefox":
+        return False, ("--method newtab is not supported for Firefox (Marionette session is "
+                       "bound to the current tab); use the default --method inplace")
     literal = url.replace("\\", "\\\\").replace('"', '\\"')
     browser_literal = _osascript_string_literal(browser)
-    script = (
-        'tell application "%s" to tell front window to make new tab '
-        'with properties {URL:"%s"}'
-    ) % (browser_literal, literal)
+    if family == "safari":
+        script = ('tell application "%s" to tell front window to set current tab to '
+                  '(make new tab with properties {URL:"%s"})') % (browser_literal, literal)
+    else:
+        script = (
+            'tell application "%s" to tell front window to make new tab '
+            'with properties {URL:"%s"}'
+        ) % (browser_literal, literal)
     proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
     if proc.returncode != 0:
         return False, proc.stderr.strip()
@@ -3186,9 +3711,16 @@ def _close_calibration_tab(browser):
     was active before the closed one was opened, but that's the browser's
     own behavior, not something this script enforces or verifies.
     """
+    browser, family = resolve_browser(browser)
+    if family == "safari":
+        clause = "tell front window to close current tab"
+    elif browser in _CHROMIUM_TELL_FORM:
+        clause = "tell active tab of front window to close"
+    else:
+        clause = "tell front window to close active tab"
     subprocess.run(
-        ["osascript", "-e", 'tell application "%s" to tell front window to close active tab'
-         % _osascript_string_literal(browser)],
+        ["osascript", "-e", 'tell application "%s" to %s'
+         % (_osascript_string_literal(browser), clause)],
         capture_output=True, text=True,
     )
 
@@ -3363,7 +3895,10 @@ def cmd_calibrate(args):
 def build_parser():
     p = argparse.ArgumentParser(
         prog="desktop",
-        description="Universal macOS desktop-control CLI (native AX tree + Arc DOM + vision fallback).",
+        description="Universal macOS desktop-control CLI (native AX tree + browser DOM + vision fallback).",
+        epilog="Global flags, placed before the subcommand: --via-agent sends the command to a "
+               "running `desktop serve` agent and fails if none is there; --agent-auto uses the "
+               "agent when one is running and otherwise runs directly, saying so on stderr.",
     )
     sub = p.add_subparsers(dest="subcommand", required=True)
 
@@ -3384,8 +3919,8 @@ def build_parser():
     sp.add_argument("--app", default=None, help="default: frontmost app")
     sp.add_argument("--window-index", type=int, default=0)
 
-    sp = sub.add_parser("dom", help="query the active tab's web page DOM (Arc only)")
-    sp.add_argument("--app", default="Arc")
+    sp = sub.add_parser("dom", help="query the active tab's web page DOM (Arc, Dia, Chrome, Brave, Edge, Vivaldi, Opera, Chromium, Safari, Firefox)")
+    sp.add_argument("--app", default=default_browser())
     sp.add_argument("--selector", default=DEFAULT_DOM_SELECTOR)
     sp.add_argument("--limit", type=int, default=200)
     sp.add_argument("--top-chrome", type=int, default=None, dest="top_chrome",
@@ -3402,7 +3937,7 @@ def build_parser():
                                         "(dispatched clicks are ignored by these widgets, "
                                         "confirmed live). Never opens the native OS <select> "
                                         "popup that CGEvents can't drive")
-    sp.add_argument("--app", default="Arc")
+    sp.add_argument("--app", default=default_browser())
     sp.add_argument("--selector", default=DEFAULT_SET_SELECT_SELECTOR,
                      help="CSS selector for candidate dropdown elements, default matches "
                           "native <select> AND common ARIA-combobox trigger patterns")
@@ -3422,14 +3957,14 @@ def build_parser():
 
     sp = sub.add_parser("set-select", help="DEPRECATED alias for `select`, kept for one release. "
                                             "Same behavior, no --retries flag (uses the default)")
-    sp.add_argument("--app", default="Arc")
+    sp.add_argument("--app", default=default_browser())
     sp.add_argument("--selector", default=DEFAULT_SET_SELECT_SELECTOR)
     sp.add_argument("--name", default=None)
     sp.add_argument("--index", type=int, default=0)
     sp.add_argument("--value", required=True)
 
     sp = sub.add_parser("fill", help="set a web input/textarea's value via the React-safe "
-                                      "native property setter + input/change/blur (Arc only). "
+                                      "native property setter + input/change/blur (any supported browser). "
                                       "Replaces `type` for web content -- synthetic keystrokes "
                                       "never reached a single Arc web input, confirmed live; "
                                       "this is the fix. Verifies by reading el.value back, and "
@@ -3444,8 +3979,8 @@ def build_parser():
     sp.add_argument("--index", type=int, default=0,
                      help="which matching element to use, 0-based, after --name filtering")
     sp.add_argument("--enter", action="store_true", help="press Return after a verified fill")
-    sp.add_argument("--app", default="Arc")
-    sp.add_argument("--await-human", type=float, default=None, dest="await_human",
+    sp.add_argument("--app", default=default_browser())
+    sp.add_argument("--await-human", type=seconds_arg, default=None, dest="await_human",
                      help="if a hand-to-human escalation fires, poll the field for up to this "
                           "many seconds for the error to clear (a human typing it manually) "
                           "instead of returning immediately")
@@ -3454,7 +3989,7 @@ def build_parser():
                           "ok==verified rule, ok can never be true when this is set)")
 
     sp = sub.add_parser("click", help="find an element by role+name (native AX apps), or by "
-                                       "--selector (web content in Arc), then click it")
+                                       "--selector (web content in a browser tab), then click it")
     sp.add_argument("--role", default=None, help="required unless --selector is given")
     sp.add_argument("--name", default=None,
                      help="AX name substring (native mode, required unless --selector), or a "
@@ -3465,7 +4000,7 @@ def build_parser():
     sp.add_argument("--double", action="store_true")
     sp.add_argument("--right", action="store_true")
     sp.add_argument("--selector", default=None,
-                     help="web mode (Arc only): CSS selector for the target element. Tries a "
+                     help="web mode (any supported browser): CSS selector for the target element. Tries a "
                           "dispatched JS click first, escalates to a REAL click at the element's "
                           "rect if its own state didn't change (isTrusted-gated widgets)")
 
@@ -3506,10 +4041,10 @@ def build_parser():
                      help="AX name substring, or with --dom: page-text substring")
     sp.add_argument("--index", type=int, default=0)
     sp.add_argument("--app", default=None)
-    sp.add_argument("--timeout", type=float, default=10.0)
+    sp.add_argument("--timeout", type=seconds_arg, default=10.0)
     sp.add_argument("--click", action="store_true", help="click the element once found")
     sp.add_argument("--dom", action="store_true",
-                     help="poll the Arc DOM instead of the AX tree, for JS-rendered "
+                     help="poll the browser DOM instead of the AX tree, for JS-rendered "
                           "content (React/Svelte lazy-mounted buttons) the AX tree can't see")
     sp.add_argument("--top-chrome", type=int, default=None, dest="top_chrome",
                      help="(--dom mode only) override the calibrated/guessed top-chrome height")
@@ -3519,26 +4054,121 @@ def build_parser():
     sp = sub.add_parser("macro", help="run a stop-on-failure JSON action sequence")
     sp.add_argument("actions_json")
 
+    sp = sub.add_parser("setup", help="readiness report for the machine and each browser; "
+                                       "dry run unless --apply, never changes macOS permissions")
+    sp.add_argument("--browser", action="append", default=[], metavar="NAME",
+                    help="limit the report to this browser (repeatable)")
+    sp.add_argument("--no-probe", action="store_true",
+                    help="do not run page JavaScript (1+1) in running browsers to test the web layer")
+    sp.add_argument("--apply", action="store_true",
+                    help="apply fixes, asking yes/no per browser (or pre-approved with --yes)")
+    sp.add_argument("--yes", action="append", default=[], metavar="BROWSER",
+                    help="pre-approve the settings edit for that browser (needs --apply). Never pass this on "
+                         "the user's behalf. Quitting a running browser always asks a person on a terminal")
+    sp.add_argument("--profile", default="Default", help="Chrome profile directory name (default Default)")
+
+    sp = sub.add_parser("serve", help="OPT-IN local agent: run in the interactive session and answer "
+                                       "`desktop --via-agent <command>` over a private AF_UNIX socket")
+    sp.add_argument("--stop", action="store_true", help="ask the running agent to stop and exit")
+    sp.add_argument("--idle-timeout", type=float, default=_agent.DEFAULT_IDLE, dest="idle_timeout",
+                    metavar="SECONDS", help="exit after this long with no request (default %d, max %d)"
+                    % (_agent.DEFAULT_IDLE, _agent.MAX_IDLE))
+    sp.add_argument("--allow-privileged", action="store_true", dest="allow_privileged",
+                    help="allow running as root, Administrator or SYSTEM (refused by default)")
+
     sp = sub.add_parser("screenshot", help="FALLBACK: full-screen capture, downsampled")
     sp.add_argument("outpath", nargs="?", default=None)
     sp.add_argument("--display", default="auto",
                      help="'auto' (default): resolves whichever display --app's window is "
                           "actually on. Or a 1-based display index, matching screencapture's "
                           "-D numbering, to force a specific one.")
-    sp.add_argument("--app", default="Arc", help="which app's window --display auto resolves against")
+    sp.add_argument("--app", default=default_browser(), help="which app's window --display auto resolves against")
 
-    sp = sub.add_parser("calibrate", help="INJECTS INPUT: auto-measure Arc's top-chrome height "
+    sp = sub.add_parser("calibrate", help="INJECTS INPUT: auto-measure a browser's top-chrome height "
                                            "with one corrective click, no screenshot")
-    sp.add_argument("--app", default="Arc")
+    sp.add_argument("--app", default=default_browser())
     sp.add_argument("--method", choices=["inplace", "newtab"], default="inplace",
                      help="inplace (default): calibrate on the CURRENT active tab via a "
                           "click-safe full-viewport overlay, no new tab, no network. "
                           "newtab: fallback, opens a throwaway http(s) tab first (needs network)")
 
+    # Web-layer subcommands: --browser is an alias of --app, and the target
+    # tab can be pinned by id (Chromium family: window + tab id; Safari:
+    # window id) instead of "front window's active tab", which is ambiguous
+    # when a browser spawns a new window for an opened link.
+    for name in ("dom", "select", "set-select", "fill", "click", "wait", "calibrate"):
+        sp = sub.choices[name]
+        sp.add_argument("--browser", dest="app", default=argparse.SUPPRESS,
+                         help="alias of --app. Accepts: " + ", ".join(sorted(BROWSER_TABLE)) +
+                              " (or a bundle id, or chrome/brave/edge)")
+        sp.add_argument("--engine", choices=ENGINES, default="auto",
+                         help="web layer engine for the Chromium family: applescript (macOS), cdp "
+                              "(DevTools protocol on 127.0.0.1, port %d or ATLAS_CDP_PORT), or auto "
+                              "(applescript on macOS, cdp elsewhere). Firefox and Zen always use "
+                              "Marionette, Safari always AppleScript" % _cdp.DEFAULT_PORT)
+        sp.add_argument("--window-id", dest="window_id", default=None,
+                         help="web layer: run page JS in this window id's active tab (Chromium "
+                              "family and Safari) instead of the front window")
+        sp.add_argument("--tab-id", dest="tab_id", default=None,
+                         help="web layer: run page JS in exactly this tab id (Chromium family; "
+                              "the window is looked up if --window-id is not given)")
+
     return p
 
 
+def cmd_serve(args):
+    if args.stop:
+        try:
+            _agent.stop()
+        except _agent.AgentError as e:
+            print(json.dumps(e.as_dict()))
+            sys.exit(1)
+        print(json.dumps({"stopped": True}))
+        return
+    try:
+        _agent.serve(run_captured, idle=args.idle_timeout, allow_privileged=args.allow_privileged,
+                     announce=lambda info: print(json.dumps(dict(
+                         info, sessionCheck=_session.check(PLATFORM.name))), flush=True),
+                     harden=True)
+    except _agent.AgentError as e:
+        print(json.dumps(e.as_dict()))
+        sys.exit(1)
+
+
+def run_captured(argv):
+    """Run one CLI invocation in this process and return (exit code, stdout,
+    stderr). The agent's runner. argv is a list, never a shell string."""
+    out, err = io.StringIO(), io.StringIO()
+    code = 0
+    _IN_AGENT["active"] = True
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            main(list(argv))
+        except KeyboardInterrupt:  # the agent was stopped or signalled while this ran
+            print(json.dumps({"error": "interrupted", "reason": "interrupted"}))
+            code = 130
+        except SystemExit as e:
+            if e.code is None:
+                code = 0
+            elif isinstance(e.code, int):
+                code = e.code
+            else:
+                print(e.code, file=sys.stderr)
+                code = 1
+        except Exception as e:
+            print(json.dumps({"error": "%s inside the agent: %s" % (type(e).__name__, e)}))
+            code = 1
+        finally:
+            _IN_AGENT["active"] = False
+    return code, out.getvalue(), err.getvalue()
+
+
+def run_via_agent(argv, auto=False):
+    return _agent.run_client(argv, auto=auto)
+
+
 DISPATCH = {
+    "serve": cmd_serve,
     "list-apps": cmd_list_apps,
     "focus": cmd_focus,
     "windows": cmd_windows,
@@ -3556,13 +4186,76 @@ DISPATCH = {
     "macro": cmd_macro,
     "screenshot": cmd_screenshot,
     "calibrate": cmd_calibrate,
+    "setup": cmd_setup,
 }
 
 
-def main():
+WEB_SUBCOMMANDS = ("dom", "select", "set-select", "fill", "click", "wait", "calibrate")
+
+
+# Commands that read the desktop (no click, no keys). A session check that
+# cannot get an answer lets these run. dom, setup and serve are not gated.
+SESSION_READ_GATED = ("list-apps", "focus", "windows", "find", "screenshot")
+
+# Commands that can reach click_xy, type_text or a key press, in ANY form:
+# `click --selector`, `wait --dom --click`, `select`, `set-select`, `fill` and
+# `calibrate` click as well when the page needs a real click. For these a check
+# that cannot get an answer is retried and then REFUSES the command.
+SESSION_INPUT_GATED = ("click", "click-xy", "type", "key", "scroll", "macro", "select", "set-select",
+                       "fill", "calibrate")
+
+SESSION_GATED = SESSION_READ_GATED + SESSION_INPUT_GATED + ("wait",)
+
+
+def _reaches_input(args):
+    if args.subcommand in SESSION_INPUT_GATED:
+        return True
+    return args.subcommand == "wait" and bool(getattr(args, "click", False))
+
+
+def session_error_for(args):
+    """The session_locked / no_interactive_desktop / session_unverified error
+    for this invocation, or None when the command does not need a desktop or
+    one is available."""
+    if args.subcommand not in SESSION_GATED:
+        return None
+    if _reaches_input(args):
+        return _session.check_for_input(PLATFORM.name)
+    if args.subcommand == "wait" and getattr(args, "dom", False):
+        return None  # reads the page only
+    return _session.check(PLATFORM.name)
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in ("--via-agent", "--agent-auto"):
+        auto = argv[0] == "--agent-auto"
+        rest = argv[1:]
+        if not rest:
+            die("%s needs a subcommand, for example: desktop %s list-apps" % (argv[0], argv[0]))
+        if not run_via_agent(rest, auto=auto):
+            argv = rest
     parser = build_parser()
-    args = parser.parse_args()
-    DISPATCH[args.subcommand](args)
+    args = parser.parse_args(argv)
+    bad = session_error_for(args)
+    if bad:
+        print(json.dumps(bad))
+        sys.exit(1)
+    if args.subcommand in WEB_SUBCOMMANDS:
+        set_js_target(getattr(args, "window_id", None), getattr(args, "tab_id", None))
+        set_engine(getattr(args, "engine", "auto"))
+        # Canonicalize aliases/bundle ids so AX lookups and .calibration.json
+        # keys use the real app name ("chrome" -> "Google Chrome"). Native
+        # (non-web) click keeps its AX app name untouched.
+        if getattr(args, "app", None) and not (args.subcommand == "click" and not args.selector):
+            args.app = resolve_browser(args.app)[0]
+    try:
+        DISPATCH[args.subcommand](args)
+    except PlatformNotSupported as e:
+        die(str(e))
+    finally:
+        _marionette_close()
+        _cdp.close()
 
 
 if __name__ == "__main__":

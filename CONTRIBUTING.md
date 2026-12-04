@@ -19,3 +19,20 @@ are welcome, but keep expectations proportionate to that.
 Open an issue with: what you ran, what you expected, what happened
 instead, your macOS version, and whether `.calibration.json` existed at
 the time (relevant for `dom`/`fill`/`select` issues).
+
+## Editing the CLI and its helper scripts
+
+The repo root holds the source of truth: `desktop`, `_ax.js`, `_key.js` and
+`_win.ps1`. The `atlas_desktop` package needs the same bytes under
+`src/atlas_desktop/` (`desktop` becomes `cli.py`). Those are real file
+copies, not symlinks, so a Windows checkout without symlink support still
+gets a working package.
+
+1. Edit the ROOT file, never the copy under `src/atlas_desktop/`.
+2. Run `python3 tools/sync_package_files.py` to refresh the copies. Add
+   `--check` to only verify: it exits non-zero when any copy differs.
+3. Commit the root file and its copy together.
+
+`tests/test_packaging.py` fails if any packaged copy is not byte-identical
+to its root file, and fails if any tracked path has git mode 120000 (a
+symlink). Do not add symlinks to the repo.

@@ -309,7 +309,16 @@ function run(argv) {
     return { ok: true, element: pressedInfo };
   }
 
+  // Bring an ALREADY RUNNING app to the front. Never launches anything: the
+  // name must match a running GUI app, and a path or bundle id (anything with
+  // "/" or ":") is refused, because Application(<path or id>).activate() would
+  // start a non-running app. Same "process not found" answer as Windows/Linux.
   function activate(appName) {
+    if (typeof appName !== "string" || !appName || /[\/:]/.test(appName)) {
+      return { error: "invalid app name (a plain name of a running app is required): " + appName };
+    }
+    var running = listApps().some(function (a) { return a.name === appName; });
+    if (!running) return { error: "process not found: " + appName };
     try {
       Application(appName).activate();
       return { ok: true, app: appName };
