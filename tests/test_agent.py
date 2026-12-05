@@ -1521,5 +1521,247 @@ class AutoFallbackTests(unittest.TestCase):
         self.assertEqual("agent_busy", json.loads(out.getvalue())["reason"])
 
 
+# -- signals, accept loop, queue cap, interrupt races -------------------------
+
+def _runs_within(seconds, fn):
+    """Run fn on a daemon thread; True when it returned in time. A hang fails the
+    test instead of hanging the suite."""
+    done = threading.Event()
+
+    def target():
+        try:
+            fn()
+        finally:
+            done.set()
+    threading.Thread(target=target, daemon=True).start()
+    return done.wait(seconds)
+
+
+class ReentrantSignalTests(unittest.TestCase):
+    def test_a_signal_while_this_thread_holds_the_lock_returns(self):
+        a = agent.Agent(_tmp_agent_dir(self), _noop_runner)
+
+        def signal_inside_the_lock():
+            with a._lock:
+                a.handle_signal(15, None)
+        self.assertTrue(_runs_within(3, signal_inside_the_lock), "handle_signal deadlocked on its own lock")
+        self.assertTrue(a.stop_event.is_set())
+
+    def test_a_signal_inside_the_lock_still_interrupts_a_command_on_another_thread(self):
+        a = agent.Agent(_tmp_agent_dir(self), _noop_runner)
+        a._begin_job(threading.get_ident() + 1)  # some other thread is running a command
+        calls = []
+
+        def signal_inside_the_lock():
+            with a._lock:
+                a.handle_signal(15, None)
+        with mock.patch.object(agent, "_async_raise", lambda ident, exc: calls.append((ident, exc))):
+            self.assertTrue(_runs_within(3, signal_inside_the_lock))
+        self.assertEqual([(threading.get_ident() + 1, KeyboardInterrupt)], calls)
+
+
+@unittest.skipUnless(POSIX, "real AF_UNIX sockets")
+class AcceptLoopTests(unittest.TestCase):
+    def test_the_acceptor_survives_an_accept_error_and_still_serves(self):
+        real = agent.unix_accept
+        state = {"raised": 0}
+
+        def flaky(sock):
+            if state["raised"] < 3:
+                state["raised"] += 1
+                raise OSError(24, "Too many open files")
+            return real(sock)
+        with mock.patch.object(agent, "unix_accept", flaky):
+            h = Harness(self)
+            self.assertTrue(h.req({"op": "ping"})["ok"])
+        self.assertEqual(3, state["raised"])
+
+    def test_the_acceptor_still_stops_when_asked_even_if_accept_keeps_failing(self):
+        with mock.patch.object(agent, "unix_accept", side_effect=OSError(24, "Too many open files")):
+            h = Harness(self)
+            time.sleep(0.2)
+            h.agent.stop_event.set()
+            h.thread.join(5)
+            self.assertFalse(h.thread.is_alive())
+
+    def test_a_connection_thread_that_cannot_start_gives_its_slot_back(self):
+        h = Harness(self)
+        real_thread = agent.threading.Thread
+
+        def thread(*a, **k):
+            target = k.get("target")
+            if getattr(target, "__name__", "") == "_connection_thread":
+                raise RuntimeError("can't start new thread")
+            return real_thread(*a, **k)
+        socks = []
+        with mock.patch.object(agent.threading, "Thread", thread):
+            for _ in range(agent.MAX_UNAUTH + 3):  # more failures than there are slots
+                s = agent.unix_socket()
+                agent.unix_connect(s, agent.sock_path(h.dir))
+                socks.append(s)
+                self.addCleanup(s.close)
+            time.sleep(0.4)
+            self.assertEqual(0, h.agent._unauth)
+        self.assertTrue(h.req({"op": "ping"})["ok"])  # the acceptor is alive and has slots
+
+    def test_the_run_after_the_cap_is_refused_with_busy(self):
+        d = _tmp_agent_dir(self)
+        a = agent.Agent(d, _noop_runner)
+        a.start()
+        acceptor = threading.Thread(target=a._accept_loop, daemon=True)
+        acceptor.start()  # nothing consumes the queue: every accepted run stays queued
+
+        def stop():
+            a.stop_event.set()
+            a._closed.set()
+            acceptor.join(5)
+            time.sleep(0.5)
+            a.cleanup()
+        self.addCleanup(stop)
+        for n in range(1, agent.MAX_QUEUED + 1):
+            # one at a time: more than MAX_UNAUTH unauthenticated connections at once are dropped
+            threading.Thread(target=lambda: agent._exchange({"op": "run", "argv": ["list-apps"]}, d, 20),
+                             daemon=True).start()
+            deadline = time.time() + 5
+            while a.jobs.qsize() < n and time.time() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(agent.MAX_QUEUED, a.jobs.qsize())
+        with self.assertRaises(agent.AgentError) as cm:
+            agent.call(["list-apps"], d, timeout=3)
+        self.assertEqual("busy", cm.exception.reason)
+        self.assertEqual(agent.MAX_QUEUED, a.jobs.qsize())  # the refused one was not queued
+        # ping and stop are not runs: they are never refused for a full queue
+        self.assertTrue(agent.ping(d)["ok"])
+
+
+class _Conn(object):
+    """The reply side of a Job, read back after _execute."""
+
+    def __init__(self):
+        self.a, self.b = socket.socketpair()
+
+    def reply(self):
+        self.b.settimeout(3)
+        buf = b""
+        while b"\n" not in buf:
+            chunk = self.b.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        return json.loads(buf.decode())
+
+
+class _QuietLog(object):
+    def line(self, **kw):
+        pass
+
+
+class InterruptRaceTests(unittest.TestCase):
+    def make_agent(self, runner=_noop_runner):
+        a = agent.Agent(_tmp_agent_dir(self), runner)
+        a.log = _QuietLog()
+        return a
+
+    def execute(self, a, argv=("list-apps",)):
+        conn = _Conn()
+        self.addCleanup(conn.a.close)
+        self.addCleanup(conn.b.close)
+        job = agent.Job(conn.a, list(argv), None, time.time())
+        a._execute(job)
+        self.assertTrue(job.done.is_set())
+        return conn.reply()
+
+    def test_one_command_gets_at_most_one_interrupt(self):
+        a = self.make_agent()
+        a._begin_job(threading.get_ident() + 1)
+        calls = []
+        with mock.patch.object(agent, "_async_raise", lambda ident, exc: calls.append(exc)):
+            for _ in range(5):
+                self.assertTrue(a.interrupt_runner())
+            a.handle_signal(15, None)
+        self.assertEqual([KeyboardInterrupt], calls)
+
+    def test_a_stale_generation_cannot_interrupt_the_next_command(self):
+        a = self.make_agent()
+        first = a._begin_job(threading.get_ident() + 1)
+        a._end_job(threading.get_ident() + 1, None)
+        second = a._begin_job(threading.get_ident() + 1)
+        self.assertNotEqual(first, second)
+        calls = []
+        with mock.patch.object(agent, "_async_raise", lambda ident, exc: calls.append(exc)):
+            a._timeout_interrupt(first)   # the first command's timer, firing late
+            self.assertFalse(a.interrupt_runner(first))
+            self.assertEqual([], calls)
+            a._timeout_interrupt(second)  # the real one still works
+        self.assertEqual([KeyboardInterrupt], calls)
+
+    def test_a_pending_interrupt_is_cleared_when_the_command_ends(self):
+        a = self.make_agent()
+        calls = []
+        with mock.patch.object(agent, "_async_raise", lambda ident, exc: calls.append(exc)):
+            self.assertEqual(0, self.execute(a)["exit"])
+        self.assertIsNone(calls[-1])  # exc=None clears whatever was sent but not yet delivered
+
+    def test_an_interrupt_landing_in_the_end_of_command_bookkeeping_changes_nothing(self):
+        a = self.make_agent()
+
+        class FlakyLock(object):
+            """Raises KeyboardInterrupt on the next `with`, like an interrupt that
+            lands right after the runner finished."""
+            def __init__(self, real):
+                self.real, self.armed = real, 0
+
+            def __enter__(self):
+                if self.armed:
+                    self.armed -= 1
+                    raise KeyboardInterrupt
+                return self.real.__enter__()
+
+            def __exit__(self, *exc):
+                return self.real.__exit__(*exc)
+        flaky = FlakyLock(a._lock)
+        a._lock = flaky
+
+        def runner(argv):
+            flaky.armed = 2
+            return 0, "{}", ""
+        a.runner = runner
+        reply = self.execute(a)
+        self.assertEqual({"ok": True, "exit": 0}, {k: reply[k] for k in ("ok", "exit")})  # not "interrupted"
+        self.assertIsNone(a._busy_thread)
+        self.assertEqual(0, flaky.armed)  # both stray interrupts were absorbed
+
+    def test_an_interrupt_during_the_command_gives_an_interrupted_reply_and_the_next_command_runs(self):
+        a = self.make_agent(spin)
+        a.runner = lambda argv: spin(argv) if argv[0] == "wait" else (0, "{}", "")
+        result = {}
+
+        def kick():
+            time.sleep(0.2)
+            for _ in range(50):
+                a.interrupt_runner()
+        threading.Thread(target=kick, daemon=True).start()
+        result["first"] = self.execute(a, ("wait",))
+        self.assertEqual("interrupted", result["first"]["reason"])
+        self.assertIsNone(a._busy_thread)
+        self.assertEqual(0, self.execute(a)["exit"])  # nothing leaked into the next command
+
+    def test_an_interrupt_that_escapes_a_command_does_not_end_the_agent_or_drop_the_reply(self):
+        h = Harness(self)
+        real = h.agent._execute
+        state = {"n": 0}
+
+        def execute(job):
+            state["n"] += 1
+            if state["n"] == 1:
+                raise KeyboardInterrupt  # escaped _execute, as a stray interrupt would
+            return real(job)
+        h.agent._execute = execute
+        first = h.req({"argv": ["list-apps"]})
+        self.assertEqual("interrupted", first["reason"])
+        self.assertTrue(h.thread.is_alive())
+        self.assertTrue(h.req({"argv": ["list-apps"]})["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

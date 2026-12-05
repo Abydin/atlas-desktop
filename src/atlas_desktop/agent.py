@@ -34,6 +34,7 @@ normal Python socket. Everywhere else the socket module is used as is.
 """
 
 import ctypes
+import functools
 import hmac
 import json
 import ntpath
@@ -72,6 +73,8 @@ ACCEPT_POLL = 0.5                # how often the loop wakes to check stop and id
 MAX_UNAUTH = 4                   # connections allowed to be unauthenticated at once; more are dropped
 AGENT_MAX_WAIT = 300.0           # hard cap, seconds, on any wait or timeout reachable through the agent
 MAX_COMMAND_SECONDS = 900.0      # one command is interrupted after this long, whatever it is doing
+MAX_QUEUED = 16                  # authenticated runs allowed to wait for the runner; more get a "busy" refusal
+ACCEPT_RETRY = 0.05              # seconds to back off after accept() fails, before trying again
 LOCK_TRIES = 5                   # the single-instance lock is retried briefly (a client probe holds it for microseconds)
 LOCK_RETRY_WAIT = 0.05
 
@@ -754,6 +757,12 @@ def validate_request(req):
     return "run", argv
 
 
+def _async_raise(ident, exc):
+    """Raise `exc` inside the thread `ident` at its next bytecode; exc=None
+    clears one that is pending."""
+    ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(ident), None if exc is None else ctypes.py_object(exc))
+
+
 class Job(object):
     """An authenticated `run` request waiting for the single runner."""
 
@@ -778,9 +787,14 @@ class Agent(object):
         self.last_activity = clock()
         self.uid = None if IS_WINDOWS else os.getuid()
         self.jobs = queue.Queue()
-        self._lock = threading.Lock()
+        # Re-entrant: a signal handler runs on the main thread, possibly while
+        # that same thread already holds this lock, and must not wait on itself.
+        self._lock = threading.RLock()
         self._unauth = 0
         self._busy_thread = None  # ident of the thread running a command, else None
+        self._busy_gen = None     # generation of the command running now
+        self._gen = 0             # counts commands; ties a timer or a stop to one command
+        self._interrupted_gen = 0  # generation that already got its one interrupt
         self._lock_fd = None      # the single-instance lock, held from start() to cleanup()
         self._sock_id = None      # (st_dev, st_ino) of the socket this instance bound
 
@@ -985,46 +999,52 @@ class Agent(object):
             self.stop_event.set()
             self.interrupt_runner()  # a stop also ends a command that is still running
 
+    def _begin_job(self, ident):
+        """Mark this thread as running a command. -> the command's generation."""
+        with self._lock:
+            self._gen += 1
+            self._busy_thread = ident
+            self._busy_gen = self._gen
+            return self._gen
+
+    def _end_job(self, ident, timer):
+        """Stop the timer, mark the thread idle and clear any interrupt that was
+        sent but has not landed yet, so it cannot hit the next command or the
+        serve loop. An interrupt that lands while this runs is absorbed: only
+        one is ever sent per command (see _request_interrupt), so the retry
+        happens at most once."""
+        while True:
+            try:
+                if timer is not None:
+                    timer.cancel()
+                with self._lock:
+                    self._busy_thread = None
+                    self._busy_gen = None
+                    _async_raise(ident, None)
+                return
+            except KeyboardInterrupt:
+                continue
+
+    def _timeout_interrupt(self, gen):
+        """The time limit of command `gen`. A no-op once that command is over,
+        even when the next one is already running on the same thread."""
+        self.interrupt_runner(gen)
+
     def _execute(self, job):
         """Run one job on the calling thread (the only runner). Always sends a
         reply and sets job.done."""
         timer = None
-        active = [True]
         ident = threading.get_ident()
-
-        def _on_timeout():
-            with self._lock:
-                if not active[0] or self._busy_thread != ident:
-                    return
-                ctypes.pythonapi.PyThreadState_SetAsyncExc(
-                    ctypes.c_ulong(ident), ctypes.py_object(KeyboardInterrupt)
-                )
-
         try:
             try:
-                with self._lock:
-                    self._busy_thread = ident
-                timer = threading.Timer(MAX_COMMAND_SECONDS, _on_timeout)
+                gen = self._begin_job(ident)
+                timer = threading.Timer(MAX_COMMAND_SECONDS, functools.partial(self._timeout_interrupt, gen))
                 timer.daemon = True
                 timer.start()
-                try:
-                    code, out, err = self.runner(list(job.argv))
-                    reply = {"ok": True, "exit": code, "stdout": out, "stderr": err}
-                    outcome = "exit=%s" % code
-                finally:
-                    # Clear _busy_thread under _lock inside the KeyboardInterrupt
-                    # handler so a late timeout or stop cannot escape to serve_forever().
-                    with self._lock:
-                        active[0] = False
-                        self._busy_thread = None
-                    if timer is not None:
-                        timer.cancel()
+                code, out, err = self.runner(list(job.argv))
+                reply = {"ok": True, "exit": code, "stdout": out, "stderr": err}
+                outcome = "exit=%s" % code
             except KeyboardInterrupt:
-                with self._lock:
-                    active[0] = False
-                    self._busy_thread = None
-                if timer is not None:
-                    timer.cancel()
                 reply = {"ok": False, "reason": "interrupted",
                          "error": "the command was interrupted (stop, signal, or the time limit)"}
                 outcome = "interrupted"
@@ -1032,6 +1052,7 @@ class Agent(object):
                 reply = {"ok": False, "reason": "command_failed",
                          "error": "the command raised %s inside the agent" % type(e).__name__}
                 outcome = "error=%s" % type(e).__name__
+            self._end_job(ident, timer)
             if len(json.dumps(reply)) > MAX_REPLY:
                 reply = {"ok": False, "reason": "reply_too_large",
                          "error": "the command's output is over %d bytes" % MAX_REPLY}
@@ -1042,25 +1063,41 @@ class Agent(object):
             self.last_activity = self.clock()
             job.done.set()
 
-    def interrupt_runner(self):
-        """Raise KeyboardInterrupt inside the thread running a command, if any.
-        (PyThreadState_SetAsyncExc: it lands at the next bytecode, so a long C
-        call finishes first; the commands here sleep in short steps.)"""
+    def _request_interrupt(self, gen=None):
+        """Interrupt the command running now, at most ONCE per command. With
+        `gen`, only if that command is still the one running (a stale timer
+        or a late stop is then a no-op). -> (a command is running, the caller
+        is that command's own thread and must raise KeyboardInterrupt itself).
+        """
         with self._lock:
             ident = self._busy_thread
-            if ident is None:
-                return False
-            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(ident), ctypes.py_object(KeyboardInterrupt))
-        return True
+            if ident is None or (gen is not None and gen != self._busy_gen):
+                return False, False
+            if self._interrupted_gen == self._busy_gen:
+                return True, False
+            self._interrupted_gen = self._busy_gen
+            if ident == threading.get_ident():
+                return True, True
+            _async_raise(ident, KeyboardInterrupt)
+            return True, False
+
+    def interrupt_runner(self, gen=None):
+        """End the command running now (KeyboardInterrupt inside the runner
+        thread; it lands at the next bytecode, so a long C call finishes first
+        and the commands here sleep in short steps). -> True when one was running."""
+        running, raise_here = self._request_interrupt(gen)
+        if raise_here:
+            raise KeyboardInterrupt
+        return running
 
     def handle_signal(self, signum, frame):
         """SIGTERM, SIGINT, SIGBREAK. Sets the stop event AND ends a command
         that is running, so Ctrl-C, `kill` and `serve --stop` cannot be
         outlived by a spinning command. In the usual case this runs on the
-        runner's own thread, so raise right here; otherwise inject into it."""
+        runner's own thread, which then gets the KeyboardInterrupt right here;
+        otherwise it is injected into the runner. The lock is re-entrant, so
+        a signal landing while this thread holds it cannot deadlock."""
         self.stop_event.set()
-        if self._busy_thread == threading.get_ident():
-            raise KeyboardInterrupt
         self.interrupt_runner()
 
     def handle(self, conn):
@@ -1098,7 +1135,14 @@ class Agent(object):
                 self._answer_simple(conn, uid, op)
                 return
             job = Job(conn, argv, uid, time.time())
-            self.jobs.put(job)
+            with self._lock:
+                full = self.jobs.qsize() >= MAX_QUEUED
+                if not full:
+                    self.jobs.put(job)
+            if full:
+                self._refuse(conn, AgentError(
+                    "busy", "%d commands are already waiting for this agent; try again shortly" % MAX_QUEUED), uid)
+                return
             while not job.done.wait(0.2):
                 if self._closed.is_set():  # the loop ended after this job was queued
                     self._send(conn, {"ok": False, "reason": "agent_stopping", "error": "the agent is stopping"})
@@ -1121,7 +1165,10 @@ class Agent(object):
             except socket.timeout:
                 continue
             except OSError:
-                break
+                # EMFILE, ECONNABORTED and friends are momentary: back off and keep serving.
+                if self.stop_event.wait(ACCEPT_RETRY):
+                    break
+                continue
             with self._lock:
                 if self._unauth >= MAX_UNAUTH:
                     drop = True
@@ -1134,7 +1181,15 @@ class Agent(object):
                 except OSError:
                     pass
                 continue
-            threading.Thread(target=self._connection_thread, args=(conn,), daemon=True).start()
+            try:
+                threading.Thread(target=self._connection_thread, args=(conn,), daemon=True).start()
+            except Exception:  # no thread to be had: give the slot back, drop this peer, keep accepting
+                with self._lock:
+                    self._unauth -= 1
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
     def serve_forever(self):
         acceptor = threading.Thread(target=self._accept_loop, daemon=True)
@@ -1148,7 +1203,15 @@ class Agent(object):
                     job = self.jobs.get(timeout=ACCEPT_POLL)
                 except queue.Empty:
                     continue
-                self._execute(job)
+                try:
+                    self._execute(job)
+                except KeyboardInterrupt:
+                    # An interrupt that escaped _execute must not end the agent
+                    # or leave this client without a reply.
+                    if not job.done.is_set():
+                        self._send(job.conn, {"ok": False, "reason": "interrupted",
+                                              "error": "the command was interrupted (stop, signal, or the time limit)"})
+                        job.done.set()
         except KeyboardInterrupt:
             pass  # a signal that landed between commands: just stop
         finally:
