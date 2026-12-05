@@ -476,6 +476,40 @@ class OsascriptTimeoutTests(unittest.TestCase):
             self.assertIsNone(desktop._clipboard_read_text())
 
 
+class ClipboardRestoreTests(unittest.TestCase):
+    def run_write(self, **kw):
+        with mock.patch.object(desktop.subprocess, "run", **kw):
+            return desktop._clipboard_write_text("x")
+
+    def test_write_reports_whether_the_clipboard_was_set(self):
+        ok = type("R", (), {"returncode": 0})()
+        bad = type("R", (), {"returncode": 1})()
+        self.assertIs(True, self.run_write(return_value=ok))
+        self.assertIs(False, self.run_write(return_value=bad))
+        self.assertIs(False, self.run_write(side_effect=desktop.subprocess.TimeoutExpired("osascript", 15)))
+
+    def relay(self, write_result):
+        with mock.patch.object(desktop, "_clipboard_read_text",
+                               side_effect=["previous text", desktop.CLIPBOARD_RELAY_SENTINEL + "[]"]), \
+                mock.patch.object(desktop, "_dom_element_extract_js", return_value="[]"), \
+                mock.patch.object(desktop, "_arc_execute_js", return_value=(True, "", "")), \
+                mock.patch.object(desktop, "_clipboard_write_text", return_value=write_result):
+            return desktop._dom_via_clipboard_relay("a", 5, "Arc")
+
+    def test_the_relay_says_when_the_previous_clipboard_could_not_be_put_back(self):
+        text, err, restored = self.relay(False)
+        self.assertEqual(("[]", None, False), (text, err, restored))
+        self.assertIs(True, self.relay(True)[2])
+
+    def test_dom_query_surfaces_clipboard_restored_false(self):
+        with mock.patch.object(desktop, "_is_app_running", return_value=True), \
+                mock.patch.object(desktop, "_arc_execute_js", return_value=(True, "", "")), \
+                mock.patch.object(desktop, "_dom_via_clipboard_relay",
+                                  return_value=(None, {"error": "relay failed"}, False)):
+            out = desktop.dom_query("Arc", "a", 5)
+        self.assertIs(False, out["clipboardRestored"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -1184,12 +1184,14 @@ def _clipboard_read_text():
 
 
 def _clipboard_write_text(text):
+    """-> True when the clipboard was set, False when osascript failed or timed out."""
     literal = text.replace("\\", "\\\\").replace('"', '\\"')
     try:
-        subprocess.run(["osascript", "-e", 'set the clipboard to "%s"' % literal],
-                       capture_output=True, text=True, timeout=OSASCRIPT_SHORT_TIMEOUT)
+        r = subprocess.run(["osascript", "-e", 'set the clipboard to "%s"' % literal],
+                           capture_output=True, text=True, timeout=OSASCRIPT_SHORT_TIMEOUT)
     except subprocess.TimeoutExpired:
-        pass
+        return False
+    return r.returncode == 0
 
 
 def _dom_via_clipboard_relay(selector, limit, browser):
@@ -1219,20 +1221,21 @@ def _dom_via_clipboard_relay(selector, limit, browser):
 
     ok, _out, err = _arc_execute_js(relay_js, browser)
     if not ok:
-        return None, {"error": "clipboard relay javascript failed: " + err}
+        return None, {"error": "clipboard relay javascript failed: " + err}, None
 
     clip_text = _clipboard_read_text()
 
+    restored = None  # None: nothing to restore
     if prior_clipboard is not None:
-        _clipboard_write_text(prior_clipboard)
+        restored = _clipboard_write_text(prior_clipboard)
     # if prior_clipboard was None (non-text or empty), leave the clipboard
     # as-is rather than guess a restore value.
 
     if clip_text is None or not clip_text.startswith(CLIPBOARD_RELAY_SENTINEL):
         return None, {"error": "clipboard relay verification failed (sentinel missing, "
-                                "stale or foreign clipboard content)"}
+                                "stale or foreign clipboard content)"}, restored
 
-    return clip_text[len(CLIPBOARD_RELAY_SENTINEL):], None
+    return clip_text[len(CLIPBOARD_RELAY_SENTINEL):], None, restored
 
 
 def _screen_backing_scale_factor(ax_frame=None):
@@ -1443,12 +1446,15 @@ def dom_query(browser, selector, limit, top_chrome_override=None, left_chrome_ov
     js = _dom_element_extract_js(selector, limit, include_pointer_scan=(selector == DEFAULT_DOM_SELECTOR))
     ok, out, err = _arc_execute_js(js, browser)
     used_clipboard = False
+    clipboard_restored = None
 
     if not ok or not out or out in ("missing value", ""):
-        out, relay_err = _dom_via_clipboard_relay(selector, limit, browser)
+        out, relay_err, clipboard_restored = _dom_via_clipboard_relay(selector, limit, browser)
         if relay_err:
             combined = dict(relay_err)
             combined["error"] = "execute javascript failed (direct: %s; %s)" % (err, relay_err["error"])
+            if clipboard_restored is False:
+                combined["clipboardRestored"] = False
             return combined
         used_clipboard = True
 
@@ -1530,6 +1536,8 @@ def dom_query(browser, selector, limit, top_chrome_override=None, left_chrome_ov
     return {
         "browser": browser,
         "usedClipboardFallback": used_clipboard,
+        # False: the relay could not put the previous clipboard text back, so the page JSON is still on it
+        "clipboardRestored": clipboard_restored,
         "windowMetrics": win_metrics,
         "windowGeometry": ax_frame,
         "jsGeometryAgreesWithAx": geometry_agrees,
