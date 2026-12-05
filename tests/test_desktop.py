@@ -440,6 +440,28 @@ class AgentCliTests(unittest.TestCase):
         choices = desktop.build_parser()._subparsers._group_actions[0].choices
         self.assertEqual(set(desktop._agent.ALLOWED) - set(choices), set())
 
+class OsascriptTimeoutTests(unittest.TestCase):
+    """The small osascript helpers in the CLI must not wait forever."""
+
+    def hang(self, argv, **kw):
+        self.assertIsNotNone(kw.get("timeout"), argv)
+        raise desktop.subprocess.TimeoutExpired(argv, kw["timeout"])
+
+    def test_opening_the_calibration_tab_reports_a_timeout(self):
+        with mock.patch.object(desktop.subprocess, "run", side_effect=self.hang), \
+                mock.patch.object(desktop, "resolve_browser", lambda b: ("Google Chrome", "chromium")):
+            ok, msg = desktop._open_calibration_tab_http("chrome", "http://127.0.0.1/x")
+        self.assertFalse(ok)
+        self.assertIn("timed out", msg)
+
+    def test_closing_the_calibration_tab_and_the_clipboard_helpers_give_up_quietly(self):
+        with mock.patch.object(desktop.subprocess, "run", side_effect=self.hang), \
+                mock.patch.object(desktop, "resolve_browser", lambda b: ("Google Chrome", "chromium")):
+            desktop._close_calibration_tab("chrome")
+            desktop._clipboard_write_text("x")
+            self.assertIsNone(desktop._clipboard_read_text())
+
+
 if __name__ == "__main__":
     unittest.main()
 

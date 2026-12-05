@@ -4,6 +4,7 @@ macOS backend keeps the old behaviour (command lines and error shapes)."""
 import importlib.machinery
 import importlib.util
 import json
+import os
 import pathlib
 import sys
 import unittest
@@ -149,6 +150,37 @@ class MacOSBackendTests(unittest.TestCase):
             self.assertTrue(self.p.native_query("find", {})["error"].startswith("could not parse AX output: "))
         with mock.patch.object(macos_mod.subprocess, "run", return_value=_proc(1, "", "bad")):
             self.assertEqual({"error": "osascript failed: bad"}, self.p.key("a", {}))
+
+    def test_every_helper_call_has_a_timeout_and_a_hang_becomes_a_typed_error(self):
+        def hang(argv, **kw):
+            self.assertIsNotNone(kw.get("timeout"), argv)
+            raise macos_mod.subprocess.TimeoutExpired(argv, kw["timeout"])
+        with mock.patch.object(macos_mod.subprocess, "run", side_effect=hang):
+            for out in (self.p.native_query("windows", {}), self.p.key("a", {}), self.p.click_xy(1, 1),
+                        self.p.type_text("x"), self.p.screenshot("/nonexistent/out.jpg", 1)):
+                self.assertTrue(out.get("timeout"), out)
+                self.assertIn("timed out after", out["error"])
+            self.assertIsNone(self.p.cursor_position())
+
+    def test_a_sips_hang_gives_a_timeout_error_and_the_workdir_is_removed(self):
+        made = []
+        real = macos_mod.tempfile.mkdtemp
+
+        def spy(*a, **k):
+            made.append(real(*a, **k))
+            return made[-1]
+
+        def run(argv, **kw):
+            self.assertIsNotNone(kw.get("timeout"), argv)
+            if argv[0].endswith("sips"):
+                raise macos_mod.subprocess.TimeoutExpired(argv, kw["timeout"])
+            return _proc()
+        with mock.patch.object(macos_mod.subprocess, "run", side_effect=run), \
+                mock.patch.object(macos_mod.tempfile, "mkdtemp", spy):
+            out = self.p.screenshot("/nonexistent/out.jpg", 1)
+        self.assertTrue(out.get("timeout"))
+        self.assertIn("sips", out["error"])
+        self.assertFalse(os.path.exists(made[0]))
 
     def test_key_passes_mods_to_key_js(self):
         with mock.patch.object(macos_mod.subprocess, "run", return_value=_proc(0, '{"ok": true}')) as run:

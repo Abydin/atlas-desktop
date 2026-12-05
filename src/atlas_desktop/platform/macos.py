@@ -20,6 +20,17 @@ _PKG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AX_JS = os.path.join(_PKG_DIR, "_ax.js")
 KEY_JS = os.path.join(_PKG_DIR, "_key.js")
 
+# A helper that hangs (a wedged Accessibility call, a stuck permission prompt)
+# must not hang the whole command, or the single runner of the local agent.
+OSASCRIPT_TIMEOUT = 120      # seconds; walking a big AX tree is slow, a wedge is slower
+CLICLICK_TIMEOUT = 60        # base; typing adds a little per character
+SCREENCAPTURE_TIMEOUT = 30
+SIPS_TIMEOUT = 30
+
+
+def _timed_out(what, seconds):
+    return {"error": "%s timed out after %d seconds" % (what, seconds), "timeout": True}
+
 
 def resolve_cliclick():
     """PATH first (covers both Homebrew prefixes and anything else on
@@ -79,10 +90,13 @@ class MacOSPlatform(Platform):
     # -- osascript JXA helpers (were run_jxa_ax / run_jxa_key) -----------
 
     def _run_jxa(self, script, argv, what):
-        proc = subprocess.run(
-            ["osascript", "-l", "JavaScript", script] + argv,
-            capture_output=True, text=True,
-        )
+        try:
+            proc = subprocess.run(
+                ["osascript", "-l", "JavaScript", script] + argv,
+                capture_output=True, text=True, timeout=OSASCRIPT_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            return _timed_out("osascript (%s)" % what, OSASCRIPT_TIMEOUT)
         if proc.returncode != 0:
             stderr = (proc.stderr or "").strip()
             if is_ax_permission_denied(stderr):
@@ -120,7 +134,12 @@ class MacOSPlatform(Platform):
     def cliclick(self, *cmds):
         if not os.access(self.cliclick_path, os.X_OK):
             return {"error": "cliclick not found at " + self.cliclick_path + " (brew install cliclick)"}
-        proc = subprocess.run([self.cliclick_path] + list(cmds), capture_output=True, text=True)
+        limit = CLICLICK_TIMEOUT + int(sum(len(c) for c in cmds) * 0.1)
+        try:
+            proc = subprocess.run([self.cliclick_path] + list(cmds), capture_output=True, text=True,
+                                  timeout=limit)
+        except subprocess.TimeoutExpired:
+            return _timed_out("cliclick", limit)
         if proc.returncode != 0:
             return {"error": "cliclick failed: " + (proc.stderr or "").strip()}
         return {"ok": True}
@@ -141,7 +160,11 @@ class MacOSPlatform(Platform):
         guess a stale/zero point."""
         if not os.access(self.cliclick_path, os.X_OK):
             return None
-        proc = subprocess.run([self.cliclick_path, "p:."], capture_output=True, text=True)
+        try:
+            proc = subprocess.run([self.cliclick_path, "p:."], capture_output=True, text=True,
+                                  timeout=CLICLICK_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return None
         if proc.returncode != 0:
             return None
         parts = proc.stdout.strip().split(",")
@@ -181,15 +204,21 @@ class MacOSPlatform(Platform):
             # screencapture on a multi-display setup stitches ALL displays into
             # a single image, which silently breaks --from-view scaling. -C
             # composites the live cursor into the capture.
-            cap = subprocess.run(["/usr/sbin/screencapture", "-x", "-C", "-D", str(display), raw_png],
-                                 capture_output=True, text=True)
+            try:
+                cap = subprocess.run(["/usr/sbin/screencapture", "-x", "-C", "-D", str(display), raw_png],
+                                     capture_output=True, text=True, timeout=SCREENCAPTURE_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                return _timed_out("screencapture", SCREENCAPTURE_TIMEOUT)
             if cap.returncode != 0:
                 return {"error": "screencapture failed: " + cap.stderr.strip()}
-            sip = subprocess.run(
-                ["/usr/bin/sips", "-Z", "1600", "-s", "format", "jpeg", "-s", "formatOptions", "60",
-                 raw_png, "--out", out_path],
-                capture_output=True, text=True,
-            )
+            try:
+                sip = subprocess.run(
+                    ["/usr/bin/sips", "-Z", "1600", "-s", "format", "jpeg", "-s", "formatOptions", "60",
+                     raw_png, "--out", out_path],
+                    capture_output=True, text=True, timeout=SIPS_TIMEOUT,
+                )
+            except subprocess.TimeoutExpired:
+                return _timed_out("sips", SIPS_TIMEOUT)
             if sip.returncode != 0:
                 return {"error": "sips downsample failed: " + sip.stderr.strip()}
             return {"ok": True}

@@ -199,6 +199,7 @@ DEFAULT_DOM_SELECTOR = ("a,button,input,textarea,select,[role=button],[onclick],
 # menu runs outside the page's JS event loop and blocks it until dismissed).
 # See browser_execute_js()'s auto-Escape-and-retry-once behavior below.
 JS_EXEC_TIMEOUT_SECONDS = 8
+OSASCRIPT_SHORT_TIMEOUT = 15  # seconds, for the small osascript helpers (tab open/close, clipboard)
 
 # Best-effort guess for Arc's top-chrome height in points, used only until a
 # real `calibrate` run has measured it for real. This number came from ONE
@@ -1172,8 +1173,11 @@ CLIPBOARD_RELAY_SENTINEL = "DESKTOP_AX_DOM_V1:"
 
 def _clipboard_read_text():
     """Best-effort read of the current clipboard as text; None if not text."""
-    r = subprocess.run(["osascript", "-e", "the clipboard as text"],
-                        capture_output=True, text=True)
+    try:
+        r = subprocess.run(["osascript", "-e", "the clipboard as text"],
+                           capture_output=True, text=True, timeout=OSASCRIPT_SHORT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return None
     if r.returncode != 0:
         return None
     return r.stdout[:-1] if r.stdout.endswith("\n") else r.stdout
@@ -1181,8 +1185,11 @@ def _clipboard_read_text():
 
 def _clipboard_write_text(text):
     literal = text.replace("\\", "\\\\").replace('"', '\\"')
-    subprocess.run(["osascript", "-e", 'set the clipboard to "%s"' % literal],
-                    capture_output=True, text=True)
+    try:
+        subprocess.run(["osascript", "-e", 'set the clipboard to "%s"' % literal],
+                       capture_output=True, text=True, timeout=OSASCRIPT_SHORT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def _dom_via_clipboard_relay(selector, limit, browser):
@@ -3697,7 +3704,11 @@ def _open_calibration_tab_http(browser, url=CALIBRATION_FALLBACK_URL):
             'tell application "%s" to tell front window to make new tab '
             'with properties {URL:"%s"}'
         ) % (browser_literal, literal)
-    proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    try:
+        proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True,
+                              timeout=OSASCRIPT_SHORT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return False, "osascript timed out after %d seconds opening the calibration tab" % OSASCRIPT_SHORT_TIMEOUT
     if proc.returncode != 0:
         return False, proc.stderr.strip()
     return True, None
@@ -3718,11 +3729,14 @@ def _close_calibration_tab(browser):
         clause = "tell active tab of front window to close"
     else:
         clause = "tell front window to close active tab"
-    subprocess.run(
-        ["osascript", "-e", 'tell application "%s" to %s'
-         % (_osascript_string_literal(browser), clause)],
-        capture_output=True, text=True,
-    )
+    try:
+        subprocess.run(
+            ["osascript", "-e", 'tell application "%s" to %s'
+             % (_osascript_string_literal(browser), clause)],
+            capture_output=True, text=True, timeout=OSASCRIPT_SHORT_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        pass  # best effort, as documented above
 
 
 def _run_single_click_calibration(browser, ax_frame, top_chrome_guess, left_chrome_guess):
