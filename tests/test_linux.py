@@ -359,6 +359,20 @@ class ScreenTests(unittest.TestCase):
         self.assertIn("never installs", out["error"])
 
 
+class WindowIdPatternTests(unittest.TestCase):
+    def test_a_window_id_with_a_trailing_newline_is_never_handed_to_a_command(self):
+        # `$` matches before a final newline; whatever the pattern, such an id
+        # must be refused before it reaches wmctrl or xdotool.
+        f = Fake()
+        p = f.backend()
+        for bad in ("0x1f\n", "0x1f ", "0x", "1f", ""):
+            with mock.patch.object(p, "_x_ready", return_value=None), \
+                    mock.patch.object(p, "_resolve", return_value=("xterm", [{"id": bad}])):
+                out = p.focus_app("xterm")
+            self.assertIn("not a hex X window id", out.get("error", ""), repr(bad))
+        self.assertEqual([], f.calls)
+
+
 class WindowTests(unittest.TestCase):
     def test_wmctrl_listing_apps_and_windows(self):
         f = Fake(answers={"wmctrl": (0, WMCTRL, ""), "xprop": (0, "_NET_ACTIVE_WINDOW(WINDOW): window id # 0x3a00003\n", "")})

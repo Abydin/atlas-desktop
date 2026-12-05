@@ -454,6 +454,13 @@ class ProfileTests(Base):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 setup_cmd.validate_profile(bad)
 
+    def test_a_trailing_newline_is_refused(self):
+        # `$` matches before a final newline; the whole string must match.
+        for bad in ("Default\n", "Profile 1\n", "a\n"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                setup_cmd.validate_profile(bad)
+        self.assertEqual("Profile 1", setup_cmd.validate_profile("Profile 1"))
+
     def test_run_setup_refuses_a_traversal_profile(self):
         with self.assertRaises(ValueError):
             setup_cmd.run_setup(self.env(), probe=False, profile="../../../tmp/x")

@@ -48,7 +48,7 @@ PUNCT_KEYS = {
 
 _XRANDR_RE = re.compile(r"^(\S+) connected( primary)? (\d+)x(\d+)\+(-?\d+)\+(-?\d+)")
 _TREE_RE = re.compile(r'^\s+(0x[0-9a-fA-F]+) "(.*)": \("([^"]*)" "([^"]*)"\)\s+(\d+)x(\d+)\+(-?\d+)\+(-?\d+)\s+\+(-?\d+)\+(-?\d+)')
-_WID_RE = re.compile(r"^0x[0-9a-fA-F]+\Z")  # a window id that is safe to put in argv
+_WID_RE = re.compile(r"0x[0-9a-fA-F]+")  # a window id that is safe to put in argv
 _ACTIVE_RE = re.compile(r"window id # (0x[0-9a-fA-F]+)")
 # xwininfo coordinates beyond this are placeholders, not screen positions.
 _GEOMETRY_LIMIT = 30000
@@ -347,7 +347,7 @@ class LinuxPlatform(Platform):
         wins = []
         for line in out.splitlines():
             f = line.split(None, 9)
-            if len(f) < 9 or not _WID_RE.match(f[0]):
+            if len(f) < 9 or not _WID_RE.fullmatch(f[0]):
                 continue  # not a window id we will hand to another command
             title = f[9] if len(f) > 9 else ""
             pid = int(f[2]) if f[2].isdigit() and int(f[2]) > 0 else None
@@ -470,7 +470,7 @@ class LinuxPlatform(Platform):
             return res
         name, mine = res
         wid = mine[0]["id"]
-        if not isinstance(wid, str) or not _WID_RE.match(wid):
+        if not isinstance(wid, str) or not _WID_RE.fullmatch(wid):
             return {"error": "refusing: window id %r is not a hex X window id" % (wid,)}
         routes = []
         if self._which("wmctrl"):

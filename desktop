@@ -3489,7 +3489,13 @@ def _private_default_scratchpad():
 
 
 def cmd_screenshot(args):
-    scratchpad = os.environ.get("ATLAS_SCRATCHPAD") or _private_default_scratchpad()
+    if _IN_AGENT["active"]:
+        # Through the agent the only allowed place is the private default (checked
+        # below), so an ATLAS_SCRATCHPAD in the agent's own environment must not
+        # turn a bare `screenshot` into a refusal.
+        scratchpad = _private_default_scratchpad()
+    else:
+        scratchpad = os.environ.get("ATLAS_SCRATCHPAD") or _private_default_scratchpad()
     ts = int(time.time())
     out_path = args.outpath or os.path.join(scratchpad, "shot_%d.jpg" % ts)
     if _IN_AGENT["active"]:

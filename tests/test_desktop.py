@@ -341,6 +341,20 @@ class AgentScreenshotPathTests(unittest.TestCase):
         self.shot(os.path.join(self.root, "a", "b.jpg"))
         self.assertEqual(2, len(self.written))
 
+    def test_a_bare_screenshot_ignores_atlas_scratchpad_in_the_agent_environment(self):
+        desktop._IN_AGENT["active"] = True
+        elsewhere = os.path.join(self.tmp.name, "elsewhere")
+        with mock.patch.dict(os.environ, {"ATLAS_SCRATCHPAD": elsewhere}):
+            self.shot(None)
+        self.assertEqual(1, len(self.written))
+        self.assertEqual(self.root, os.path.dirname(self.written[0]))
+
+    def test_outside_the_agent_atlas_scratchpad_still_picks_the_default_directory(self):
+        elsewhere = os.path.join(self.tmp.name, "elsewhere")
+        with mock.patch.dict(os.environ, {"ATLAS_SCRATCHPAD": elsewhere}):
+            self.shot(None)
+        self.assertEqual(elsewhere, os.path.dirname(self.written[0]))
+
     def test_a_path_outside_it_is_refused_before_anything_is_written(self):
         desktop._IN_AGENT["active"] = True
         for bad in ("/tmp/elsewhere.jpg", "relative.jpg", os.path.join(self.root, "..", "x.jpg"),

@@ -126,14 +126,14 @@ def running_set(env):
 # state readers
 # ---------------------------------------------------------------------------
 
-_PROFILE_RE = re.compile(r"^[A-Za-z0-9 _-]{1,64}$")  # covers Default and "Profile <n>"
+_PROFILE_RE = re.compile(r"[A-Za-z0-9 _-]{1,64}")  # covers Default and "Profile <n>"
 
 
 def validate_profile(profile):
     """The profile argument is joined into a path, so only a plain directory
     name is accepted: `Default`, `Profile <n>`, or letters, digits, space,
     underscore and hyphen (1 to 64). No separators, dots or absolute paths."""
-    if not isinstance(profile, str) or not _PROFILE_RE.match(profile) or not profile.strip():
+    if not isinstance(profile, str) or not _PROFILE_RE.fullmatch(profile) or not profile.strip():
         raise ValueError("invalid --profile %r: use Default, Profile <n>, or 1 to 64 of letters, "
                          "digits, space, underscore, hyphen" % (profile,))
     return profile
