@@ -34,6 +34,7 @@ normal Python socket. Everywhere else the socket module is used as is.
 """
 
 import ctypes
+import errno
 import functools
 import hmac
 import json
@@ -74,6 +75,7 @@ MAX_UNAUTH = 4                   # connections allowed to be unauthenticated at 
 AGENT_MAX_WAIT = 300.0           # hard cap, seconds, on any wait or timeout reachable through the agent
 MAX_COMMAND_SECONDS = 900.0      # one command is interrupted after this long, whatever it is doing
 MAX_QUEUED = 16                  # authenticated runs allowed to wait for the runner; more get a "busy" refusal
+ACCEPT_LOG_EVERY = 10.0           # seconds between accept_error log lines
 ACCEPT_RETRY = 0.05              # seconds to back off after accept() fails, before trying again
 LOCK_TRIES = 5                   # the single-instance lock is retried briefly (a client probe holds it for microseconds)
 LOCK_RETRY_WAIT = 0.05
@@ -149,22 +151,29 @@ def lock_path(d):
 # connection might be stale or might be a live agent with a full backlog, and
 # only the lock tells them apart. The file is never deleted.
 
-def _try_lock(fd):
-    """Take the exclusive lock without waiting. -> True when taken."""
-    if IS_WINDOWS:
-        import msvcrt
-        try:
+# errno values that mean "somebody else holds it". Anything else (ENOLCK, ENOTSUP,
+# EINVAL on a filesystem without flock, ...) is a different problem and must not be
+# reported as a live agent. EDEADLK is what msvcrt.locking raises for a held region.
+_LOCK_HELD_ERRNOS = frozenset(
+    e for e in (getattr(errno, n, None) for n in ("EWOULDBLOCK", "EAGAIN", "EACCES", "EDEADLK")) if e)
+
+
+def _try_lock(fd, path="the lock file"):
+    """Take the exclusive lock without waiting. -> True when taken, False when
+    another process holds it. Any other failure raises lock_unsupported."""
+    try:
+        if IS_WINDOWS:
+            import msvcrt
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            return True
-        except OSError:
-            return False
-    import fcntl
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return True
-    except OSError:
-        return False
+    except OSError as e:
+        if e.errno in _LOCK_HELD_ERRNOS:
+            return False
+        raise AgentError("lock_unsupported", "cannot lock %s: %s" % (path, e))
 
 
 def _unlock(fd):
@@ -183,25 +192,36 @@ def _unlock(fd):
 def _open_lock_file(d):
     flags = os.O_RDWR | os.O_CREAT
     flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    return os.open(lock_path(d), flags, 0o600)
+    try:
+        return os.open(lock_path(d), flags, 0o600)
+    except OSError as e:
+        raise AgentError("lock_unavailable", "cannot open the lock file %s: %s" % (lock_path(d), e))
 
 
 def agent_process_alive(d=None):
-    """True when a live agent holds the single-instance lock in `d`. False when
-    there is no lock file, or nobody holds it (an agent from before this lock
-    existed cannot be told apart from no agent)."""
+    """Does a live agent hold the single-instance lock in `d`?
+
+    True: one does. False: CERTAIN that none does (no lock file, or the lock
+    could be taken). None: could not tell (the lock file cannot be opened, or
+    the filesystem does not support the lock). Callers that would run a command
+    directly must treat None like True: a direct run is allowed only when it is
+    certain no agent holds the lock. An agent from before this lock existed
+    cannot be told apart from no agent."""
     check_override_dir(d)
     d = d or default_dir()
     if not os.path.lexists(lock_path(d)):
         return False
     try:
         fd = _open_lock_file(d)
-    except OSError:
-        return False
+    except AgentError:
+        return None
     try:
-        if _try_lock(fd):
-            _unlock(fd)
-            return False
+        try:
+            if _try_lock(fd, lock_path(d)):
+                _unlock(fd)
+                return False
+        except AgentError:
+            return None
         return True
     finally:
         os.close(fd)
@@ -763,6 +783,10 @@ def _async_raise(ident, exc):
     ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(ident), None if exc is None else ctypes.py_object(exc))
 
 
+_INTERRUPTED = {"ok": False, "reason": "interrupted",
+                "error": "the command was interrupted (stop, signal, or the time limit)"}
+
+
 class Job(object):
     """An authenticated `run` request waiting for the single runner."""
 
@@ -787,6 +811,12 @@ class Agent(object):
         self.last_activity = clock()
         self.uid = None if IS_WINDOWS else os.getuid()
         self.jobs = queue.Queue()
+        # Jobs put on the queue and not yet taken by the runner. Changed only under
+        # self._lock. The queue's own mutex is NEVER touched while self._lock is held:
+        # a signal handler takes self._lock on the thread that may be inside jobs.get()
+        # holding that mutex, so the two orders together deadlock.
+        self._queued = 0
+        self._accept_logged = None  # monotonic time of the last accept_error log line
         # Re-entrant: a signal handler runs on the main thread, possibly while
         # that same thread already holds this lock, and must not wait on itself.
         self._lock = threading.RLock()
@@ -847,11 +877,15 @@ class Agent(object):
         fd = _open_lock_file(self.dir)
         try:
             if not IS_WINDOWS:
+                try:
+                    os.fchmod(fd, 0o600)  # a file we own with loose bits heals; one we do not own is refused below
+                except OSError:
+                    pass
                 problem = stat_problem(os.fstat(fd), self.uid, want_dir=False)
                 if problem:
                     raise AgentError("unsafe_dir", "refusing lock file %s: it %s" % (lock_path(self.dir), problem))
             for i in range(LOCK_TRIES):
-                if _try_lock(fd):
+                if _try_lock(fd, lock_path(self.dir)):
                     self._lock_fd = fd
                     return
                 if i + 1 < LOCK_TRIES:
@@ -1030,29 +1064,42 @@ class Agent(object):
         even when the next one is already running on the same thread."""
         self.interrupt_runner(gen)
 
+    def _run_job(self, job, ident, state):
+        """begin, run, end. `state` keeps what the caller needs if an interrupt
+        escapes from anywhere in here: the timer to stop and, once the command
+        has finished, its result."""
+        try:
+            gen = self._begin_job(ident)
+            state["timer"] = threading.Timer(MAX_COMMAND_SECONDS, functools.partial(self._timeout_interrupt, gen))
+            state["timer"].daemon = True
+            state["timer"].start()
+            code, out, err = self.runner(list(job.argv))
+            state["result"] = ({"ok": True, "exit": code, "stdout": out, "stderr": err}, "exit=%s" % code)
+        except KeyboardInterrupt:
+            if state["result"] is None:  # an interrupt after the command finished keeps its result
+                state["result"] = (_INTERRUPTED, "interrupted")
+        except Exception as e:  # the command crashed; say so, do not leak a traceback
+            state["result"] = ({"ok": False, "reason": "command_failed",
+                                "error": "the command raised %s inside the agent" % type(e).__name__},
+                               "error=%s" % type(e).__name__)
+        self._end_job(ident, state["timer"])
+
     def _execute(self, job):
         """Run one job on the calling thread (the only runner). Always sends a
         reply and sets job.done."""
-        timer = None
         ident = threading.get_ident()
+        state = {"timer": None, "result": None}
         try:
             try:
-                gen = self._begin_job(ident)
-                timer = threading.Timer(MAX_COMMAND_SECONDS, functools.partial(self._timeout_interrupt, gen))
-                timer.daemon = True
-                timer.start()
-                code, out, err = self.runner(list(job.argv))
-                reply = {"ok": True, "exit": code, "stdout": out, "stderr": err}
-                outcome = "exit=%s" % code
+                self._run_job(job, ident, state)
             except KeyboardInterrupt:
-                reply = {"ok": False, "reason": "interrupted",
-                         "error": "the command was interrupted (stop, signal, or the time limit)"}
-                outcome = "interrupted"
-            except Exception as e:  # the command crashed; say so, do not leak a traceback
-                reply = {"ok": False, "reason": "command_failed",
-                         "error": "the command raised %s inside the agent" % type(e).__name__}
-                outcome = "error=%s" % type(e).__name__
-            self._end_job(ident, timer)
+                # The one interrupt of this command landed outside _run_job's own
+                # handlers (after the runner returned, before the bookkeeping).
+                # Finish the bookkeeping; keep the command's result if it had one.
+                self._end_job(ident, state["timer"])
+                if state["result"] is None:
+                    state["result"] = (_INTERRUPTED, "interrupted")
+            reply, outcome = state["result"]
             if len(json.dumps(reply)) > MAX_REPLY:
                 reply = {"ok": False, "reason": "reply_too_large",
                          "error": "the command's output is over %d bytes" % MAX_REPLY}
@@ -1118,6 +1165,29 @@ class Agent(object):
             except OSError:
                 pass
 
+    def _enqueue(self, job):
+        """Reserve a place under the lock (counter only), then put outside it.
+        -> False when MAX_QUEUED runs are already waiting."""
+        with self._lock:
+            if self._queued >= MAX_QUEUED:
+                return False
+            self._queued += 1
+        try:
+            self.jobs.put(job)
+        except BaseException:
+            with self._lock:
+                self._queued -= 1
+            raise
+        return True
+
+    def _dequeue(self, timeout=None):
+        """Take the next job (queue.Empty when none). The counter is adjusted after
+        the queue call returned, under the lock, never inside it."""
+        job = self.jobs.get_nowait() if timeout is None else self.jobs.get(timeout=timeout)
+        with self._lock:
+            self._queued -= 1
+        return job
+
     def _connection_thread(self, conn):
         """One short-lived thread per accepted connection: it authenticates,
         and a `run` is queued for the single runner (the thread waits so the
@@ -1135,10 +1205,7 @@ class Agent(object):
                 self._answer_simple(conn, uid, op)
                 return
             job = Job(conn, argv, uid, time.time())
-            with self._lock:
-                full = self.jobs.qsize() >= MAX_QUEUED
-                if not full:
-                    self.jobs.put(job)
+            full = not self._enqueue(job)
             if full:
                 self._refuse(conn, AgentError(
                     "busy", "%d commands are already waiting for this agent; try again shortly" % MAX_QUEUED), uid)
@@ -1158,14 +1225,27 @@ class Agent(object):
             except OSError:
                 pass
 
+    def _log_accept_error(self, exc):
+        now = time.monotonic()
+        if self._accept_logged is not None and now - self._accept_logged < ACCEPT_LOG_EVERY:
+            return
+        self._accept_logged = now
+        try:
+            self.log.line(req="accept_error", error=type(exc).__name__)
+        except Exception:
+            pass
+
     def _accept_loop(self):
         while not self.stop_event.is_set():
             try:
                 conn = unix_accept(self.srv)
             except socket.timeout:
                 continue
-            except OSError:
-                # EMFILE, ECONNABORTED and friends are momentary: back off and keep serving.
+            except Exception as e:
+                # EMFILE, ECONNABORTED and friends are momentary, and nothing else may end
+                # the acceptor silently either: say so (rate limited, type name only),
+                # back off and keep serving.
+                self._log_accept_error(e)
                 if self.stop_event.wait(ACCEPT_RETRY):
                     break
                 continue
@@ -1200,7 +1280,7 @@ class Agent(object):
                     self.log.line(req="idle_exit", idle_seconds=int(self.idle))
                     break
                 try:
-                    job = self.jobs.get(timeout=ACCEPT_POLL)
+                    job = self._dequeue(ACCEPT_POLL)
                 except queue.Empty:
                     continue
                 try:
@@ -1219,7 +1299,7 @@ class Agent(object):
             acceptor.join(ACCEPT_POLL * 4 + 1)
             while True:  # anything still queued gets a clean refusal, not a hang
                 try:
-                    job = self.jobs.get_nowait()
+                    job = self._dequeue()
                 except queue.Empty:
                     break
                 self._send(job.conn, {"ok": False, "reason": "agent_stopping", "error": "the agent is stopping"})
@@ -1252,20 +1332,24 @@ def serve(runner, directory=None, idle=DEFAULT_IDLE, allow_privileged=False, ann
     d = directory or default_dir()
     agent = (agent_factory or Agent)(d, runner, idle=idle)
     agent.start()
-    if harden:
-        harden_process(d)
-    if install_signals and threading.current_thread() is threading.main_thread():
-        stop = agent.handle_signal
-        for name in ("SIGTERM", "SIGINT", "SIGBREAK"):
-            if hasattr(signal, name):
-                try:
-                    signal.signal(getattr(signal, name), stop)
-                except (ValueError, OSError):
-                    pass
-    agent.log.line(req="start", pid=os.getpid(), idle_seconds=int(idle))
-    if announce:
-        announce({"serving": True, "socket": sock_path(d), "pid": os.getpid(),
-                  "idleTimeoutSeconds": idle, "tokenFile": token_path(d)})
+    try:
+        if harden:
+            harden_process(d)
+        if install_signals and threading.current_thread() is threading.main_thread():
+            stop = agent.handle_signal
+            for name in ("SIGTERM", "SIGINT", "SIGBREAK"):
+                if hasattr(signal, name):
+                    try:
+                        signal.signal(getattr(signal, name), stop)
+                    except (ValueError, OSError):
+                        pass
+        agent.log.line(req="start", pid=os.getpid(), idle_seconds=int(idle))
+        if announce:
+            announce({"serving": True, "socket": sock_path(d), "pid": os.getpid(),
+                      "idleTimeoutSeconds": idle, "tokenFile": token_path(d)})
+    except BaseException:  # e.g. announce hit a closed pipe: leave no stale socket or token
+        agent.cleanup()
+        raise
     agent.serve_forever()
     agent.log.line(req="stop_done")
     return 0
@@ -1277,8 +1361,8 @@ def _connect(d, timeout):
     path = sock_path(d)
     s = unix_socket()
     try:
+        s.settimeout(timeout)  # before the connect: a full backlog can block it on some systems
         unix_connect(s, path)
-        s.settimeout(timeout)
     except (FileNotFoundError, ConnectionRefusedError):
         s.close()
         raise AgentError("agent_unavailable", "no agent is listening on %s (start one with `desktop serve`)" % path)
@@ -1354,9 +1438,13 @@ def run_client(argv, auto=False):
         code, out, err = call(argv)
     except AgentError as e:
         if auto and e.reason == "agent_unavailable":
-            if agent_process_alive():
+            alive = agent_process_alive()
+            if alive is True:
                 e = AgentError("agent_busy", "an agent is running but did not accept the connection (busy); "
                                              "not running directly, try again shortly")
+            elif alive is None:
+                e = AgentError("agent_unverified", "could not check whether an agent is running (%s); not "
+                                                   "running directly" % e.message)
             else:
                 sys.stderr.write("desktop: no agent running, running directly (%s)\n" % e.message)
                 return False

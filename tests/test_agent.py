@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import signal
 import pathlib
 import shutil
 import socket
@@ -1419,9 +1420,30 @@ class SingleInstanceTests(unittest.TestCase):
         target = os.path.join(os.path.dirname(d), "elsewhere")
         open(target, "w").close()
         os.symlink(target, agent.lock_path(d))
-        with self.assertRaises(OSError):
+        with self.assertRaises(agent.AgentError) as cm:
             agent.Agent(d, _noop_runner).start()
+        self.assertEqual("lock_unavailable", cm.exception.reason)  # a clean error, not a raw OSError
         self.assertFalse(os.path.lexists(agent.sock_path(d)))
+
+    def test_a_directory_at_the_lock_path_is_a_clean_error(self):
+        d = _tmp_agent_dir(self)
+        agent.prepare_dir(d)
+        os.mkdir(agent.lock_path(d))
+        with self.assertRaises(agent.AgentError) as cm:
+            agent.Agent(d, _noop_runner).start()
+        self.assertEqual("lock_unavailable", cm.exception.reason)
+        self.assertFalse(os.path.lexists(agent.sock_path(d)))
+
+    def test_a_lock_file_with_loose_permissions_heals(self):
+        d = _tmp_agent_dir(self)
+        agent.prepare_dir(d)
+        fd = os.open(agent.lock_path(d), os.O_CREAT | os.O_RDWR, 0o666)
+        os.close(fd)
+        os.chmod(agent.lock_path(d), 0o666)
+        a = agent.Agent(d, _noop_runner)
+        a.start()
+        self.addCleanup(a.cleanup)
+        self.assertEqual(0o600, stat.S_IMODE(os.lstat(agent.lock_path(d)).st_mode))
 
 
 class WindowsLockTests(unittest.TestCase):
@@ -1455,6 +1477,120 @@ class WindowsLockTests(unittest.TestCase):
     def test_a_held_lock_is_reported_not_raised(self):
         got, _ = self.run_with(True)
         self.assertFalse(got)
+
+    def test_only_a_lock_violation_means_held_any_other_error_is_unsupported(self):
+        import errno as _errno
+        for held in (_errno.EACCES, _errno.EDEADLK):
+            fake = self.FakeMsvcrt(False)
+            fake.locking = mock.Mock(side_effect=OSError(held, "x"))
+            with mock.patch.object(agent, "IS_WINDOWS", True), mock.patch.dict(sys.modules, {"msvcrt": fake}):
+                self.assertFalse(agent._try_lock(os.open(os.devnull, os.O_RDONLY), "lockfile"))
+        fake = self.FakeMsvcrt(False)
+        fake.locking = mock.Mock(side_effect=OSError(_errno.EINVAL, "bad"))
+        with mock.patch.object(agent, "IS_WINDOWS", True), mock.patch.dict(sys.modules, {"msvcrt": fake}):
+            with self.assertRaises(agent.AgentError) as cm:
+                agent._try_lock(os.open(os.devnull, os.O_RDONLY), "lockfile")
+        self.assertEqual("lock_unsupported", cm.exception.reason)
+        self.assertIn("cannot lock lockfile", cm.exception.message)
+
+
+@unittest.skipUnless(POSIX, "flock")
+class LockErrnoTests(unittest.TestCase):
+    def flock_fails(self, err):
+        return mock.patch("fcntl.flock", side_effect=OSError(err, os.strerror(err)))
+
+    def test_a_held_lock_is_false_whatever_the_flavour_of_would_block(self):
+        import errno as _errno
+        fd = os.open(os.devnull, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        for err in (_errno.EWOULDBLOCK, _errno.EAGAIN, _errno.EACCES):
+            with self.flock_fails(err):
+                self.assertFalse(agent._try_lock(fd))
+
+    def test_a_filesystem_without_flock_is_lock_unsupported_not_already_running(self):
+        import errno as _errno
+        fd = os.open(os.devnull, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        with self.flock_fails(_errno.ENOLCK):
+            with self.assertRaises(agent.AgentError) as cm:
+                agent._try_lock(fd, "/x/agent.lock")
+        self.assertEqual("lock_unsupported", cm.exception.reason)
+        self.assertIn("cannot lock /x/agent.lock", cm.exception.message)
+
+    def test_serve_start_reports_lock_unsupported_and_makes_nothing(self):
+        import errno as _errno
+        d = _tmp_agent_dir(self)
+        with self.flock_fails(_errno.ENOTSUP):
+            with self.assertRaises(agent.AgentError) as cm:
+                agent.Agent(d, _noop_runner).start()
+        self.assertEqual("lock_unsupported", cm.exception.reason)
+        self.assertFalse(os.path.lexists(agent.sock_path(d)))
+        self.assertFalse(os.path.lexists(agent.token_path(d)))
+
+    def test_agent_process_alive_is_unknown_not_false_when_the_lock_cannot_be_tested(self):
+        import errno as _errno
+        d = _tmp_agent_dir(self)
+        agent.prepare_dir(d)
+        os.close(agent._open_lock_file(d))
+        self.assertIs(False, agent.agent_process_alive(d))
+        with self.flock_fails(_errno.ENOLCK):
+            self.assertIsNone(agent.agent_process_alive(d))
+        os.chmod(agent.lock_path(d), 0)
+        if os.getuid() != 0:
+            self.assertIsNone(agent.agent_process_alive(d))  # cannot open it: unknown
+        os.chmod(agent.lock_path(d), 0o600)
+
+    def test_auto_does_not_run_directly_when_it_cannot_tell(self):
+        import errno as _errno
+        d = _tmp_agent_dir(self)
+        agent.prepare_dir(d)
+        os.close(agent._open_lock_file(d))
+        out = io.StringIO()
+        with mock.patch.object(agent, "default_dir", lambda environ=None, windows=None: d), \
+                mock.patch.object(agent, "call", side_effect=agent.AgentError("agent_unavailable", "refused")), \
+                self.flock_fails(_errno.ENOLCK), contextlib.redirect_stdout(out), \
+                self.assertRaises(SystemExit):
+            agent.run_client(["click-xy", "1", "2"], auto=True)
+        self.assertEqual("agent_unverified", json.loads(out.getvalue())["reason"])
+
+
+class ServeCleanupTests(unittest.TestCase):
+    @unittest.skipUnless(POSIX, "real AF_UNIX sockets")
+    def test_a_broken_announce_leaves_no_socket_or_token(self):
+        d = _tmp_agent_dir(self)
+
+        def announce(info):
+            raise BrokenPipeError("stdout closed")
+        with self.assertRaises(BrokenPipeError):
+            agent.serve(_noop_runner, d, announce=announce, install_signals=False, privileged=False)
+        self.assertFalse(os.path.lexists(agent.sock_path(d)))
+        self.assertFalse(os.path.lexists(agent.token_path(d)))
+        self.assertFalse(agent.agent_process_alive(d))  # and the lock was released
+
+
+class ConnectTimeoutTests(unittest.TestCase):
+    def test_the_timeout_is_set_before_the_connect(self):
+        seen = {}
+
+        class Sock(object):
+            def __init__(self):
+                self.t = None
+
+            def settimeout(self, t):
+                self.t = t
+
+            def close(self):
+                pass
+        sock = Sock()
+
+        def connect(s, path):
+            seen["timeout_at_connect"] = s.t
+            raise socket.timeout("backlog full")
+        with mock.patch.object(agent, "unix_socket", lambda: sock), mock.patch.object(agent, "unix_connect", connect):
+            with self.assertRaises(agent.AgentError) as cm:
+                agent._connect("/nonexistent", 7.0)
+        self.assertEqual(7.0, seen["timeout_at_connect"])
+        self.assertEqual("agent_unavailable", cm.exception.reason)
 
 
 @unittest.skipUnless(POSIX, "real AF_UNIX probing")
@@ -1604,6 +1740,33 @@ class AcceptLoopTests(unittest.TestCase):
             self.assertEqual(0, h.agent._unauth)
         self.assertTrue(h.req({"op": "ping"})["ok"])  # the acceptor is alive and has slots
 
+    def test_persistent_accept_errors_are_logged_once_without_content_and_a_non_oserror_does_not_end_the_acceptor(self):
+        class Rec(object):
+            def __init__(self):
+                self.lines = []
+
+            def line(self, **kw):
+                self.lines.append(kw)
+        h = Harness(self)
+        h.agent.log = Rec()
+        real = agent.unix_accept
+        state = {"n": 0}
+
+        def failing(sock):
+            state["n"] += 1
+            if state["n"] <= 12:
+                raise (OSError(24, "Too many open files /secret/path") if state["n"] % 2 else ValueError("secret text"))
+            return real(sock)
+        with mock.patch.object(agent, "unix_accept", failing):
+            deadline = time.time() + 5
+            while state["n"] <= 12 and time.time() < deadline:  # let the acceptor go through every failure first
+                time.sleep(0.02)
+            self.assertTrue(h.req({"op": "ping"})["ok"])
+        errs = [l for l in h.agent.log.lines if l.get("req") == "accept_error"]
+        self.assertEqual(1, len(errs), errs)  # rate limited
+        self.assertEqual({"req": "accept_error", "error": "OSError"}, errs[0])  # type name only
+        self.assertTrue(h.thread.is_alive())
+
     def test_the_run_after_the_cap_is_refused_with_busy(self):
         d = _tmp_agent_dir(self)
         a = agent.Agent(d, _noop_runner)
@@ -1632,6 +1795,96 @@ class AcceptLoopTests(unittest.TestCase):
         self.assertEqual(agent.MAX_QUEUED, a.jobs.qsize())  # the refused one was not queued
         # ping and stop are not runs: they are never refused for a full queue
         self.assertTrue(agent.ping(d)["ok"])
+
+
+_STRESS = r"""
+import queue, signal, sys, tempfile, threading, time
+sys.path.insert(0, sys.argv[1])
+from atlas_desktop import agent
+
+class Quiet(object):
+    def line(self, **kw):
+        pass
+
+a = agent.Agent(tempfile.mkdtemp(), lambda argv: (0, "", ""))
+a.log = Quiet()
+inside = []
+
+def handler(signum, frame):
+    if inside:  # no re-entry of the handler itself; the lock is what is under test
+        return
+    inside.append(1)
+    try:
+        a.handle_signal(signum, frame)
+    finally:
+        inside.pop()
+
+signal.signal(signal.SIGALRM, handler)
+stop = []
+
+def connection_critical_section():
+    while not stop:
+        a._enqueue(agent.Job(None, ["list-apps"], None, 0))
+        time.sleep(0.00005)  # a real connection thread is not a spin loop; keeps the lock fair
+
+threads = [threading.Thread(target=connection_critical_section, daemon=True) for _ in range(3)]
+for t in threads:
+    t.start()
+signal.setitimer(signal.ITIMER_REAL, 0.001, 0.001)  # a signal every millisecond, on this thread
+end = time.time() + 4
+while time.time() < end:
+    try:
+        a._dequeue()   # a tight loop: much of the time is inside the queue's own mutex
+    except queue.Empty:
+        pass
+signal.setitimer(signal.ITIMER_REAL, 0)
+stop.append(1)
+print("finished")
+"""
+
+
+@unittest.skipUnless(POSIX and hasattr(signal, "setitimer"), "needs SIGALRM")
+class QueueSignalDeadlockTests(unittest.TestCase):
+    def test_a_fast_signal_source_against_the_connection_critical_section_never_hangs(self):
+        # A signal handler takes the agent's lock on the thread that may be inside
+        # the queue's own mutex. If any thread takes the agent's lock and THEN the
+        # queue's mutex, the two meet and SIGTERM, Ctrl-C and `serve --stop` hang.
+        # A subprocess with a hard timeout makes a hang fail in seconds.
+        try:
+            r = subprocess.run([sys.executable, "-B", "-c", _STRESS, str(ROOT / "src")],
+                               capture_output=True, text=True, timeout=40)
+        except subprocess.TimeoutExpired:
+            self.fail("deadlock: the signal handler and the connection threads waited on each other")
+        self.assertEqual("finished", r.stdout.strip(), r.stderr[-500:])
+
+    def test_the_queue_is_not_touched_while_the_agent_lock_is_held(self):
+        a = agent.Agent(_tmp_agent_dir(self), _noop_runner)
+        inner = a.jobs
+        held = []
+
+        class Spy(object):
+            def __getattr__(self, name):
+                real = getattr(inner, name)
+
+                def call(*args, **kw):
+                    held.append((name, a._lock._is_owned()))
+                    return real(*args, **kw)
+                return call
+        a.jobs = Spy()
+        self.assertTrue(a._enqueue(agent.Job(None, ["x"], None, 0)))
+        a._dequeue(1)
+        a._enqueue(agent.Job(None, ["x"], None, 0))
+        a._dequeue()
+        self.assertEqual([False] * 4, [h for _, h in held], held)
+        self.assertEqual(0, a._queued)
+
+    def test_the_cap_counts_waiting_jobs_and_a_taken_job_frees_a_place(self):
+        a = agent.Agent(_tmp_agent_dir(self), _noop_runner)
+        for _ in range(agent.MAX_QUEUED):
+            self.assertTrue(a._enqueue(agent.Job(None, ["x"], None, 0)))
+        self.assertFalse(a._enqueue(agent.Job(None, ["x"], None, 0)))
+        a._dequeue(1)
+        self.assertTrue(a._enqueue(agent.Job(None, ["x"], None, 0)))
 
 
 class _Conn(object):
@@ -1730,6 +1983,32 @@ class InterruptRaceTests(unittest.TestCase):
         self.assertEqual({"ok": True, "exit": 0}, {k: reply[k] for k in ("ok", "exit")})  # not "interrupted"
         self.assertIsNone(a._busy_thread)
         self.assertEqual(0, flaky.armed)  # both stray interrupts were absorbed
+
+    def test_an_interrupt_between_the_runner_returning_and_the_bookkeeping_keeps_the_reply(self):
+        a = self.make_agent()
+        real_end = a._end_job
+        state = {"n": 0}
+
+        def end_job(ident, timer):
+            state["n"] += 1
+            if state["n"] == 1:
+                raise KeyboardInterrupt  # lands before _end_job's own try
+            return real_end(ident, timer)
+        a._end_job = end_job
+        reply = self.execute(a)
+        self.assertEqual({"ok": True, "exit": 0}, {k: reply[k] for k in ("ok", "exit")})  # the command's own result
+        self.assertIsNone(a._busy_thread)
+
+    def test_an_interrupt_before_the_command_has_any_result_is_an_interrupted_reply(self):
+        a = self.make_agent()
+        real_begin = a._begin_job
+
+        def begin(ident):
+            real_begin(ident)
+            raise KeyboardInterrupt
+        a._begin_job = begin
+        self.assertEqual("interrupted", self.execute(a)["reason"])
+        self.assertIsNone(a._busy_thread)
 
     def test_an_interrupt_during_the_command_gives_an_interrupted_reply_and_the_next_command_runs(self):
         a = self.make_agent(spin)
