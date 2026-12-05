@@ -5,6 +5,8 @@ README records how that was proven. Sockets here are real AF_UNIX sockets in a
 private directory (the server runs in a thread with a fake runner), and the
 checks that depend on other users or other operating systems use fakes."""
 
+import contextlib
+import io
 import json
 import os
 import pathlib
@@ -1315,6 +1317,209 @@ class WinsockShimTests(unittest.TestCase):
         with mock.patch("select.select", return_value=([s], [], [])):
             with self.assertRaises(OSError):
                 agent.unix_accept(s)
+
+# -- single instance, ownership of files, auto fallback ------------------------
+
+def _tmp_agent_dir(test):
+    base = tempfile.mkdtemp(prefix="ad-")
+    test.addCleanup(shutil.rmtree, base, True)
+    return os.path.join(base, "agent")
+
+
+def _noop_runner(argv):
+    return 0, "", ""
+
+
+@unittest.skipUnless(POSIX, "real AF_UNIX probing")
+class SingleInstanceTests(unittest.TestCase):
+    def probe_connects(self, d):
+        s = agent.unix_socket()
+        try:
+            agent.unix_connect(s, agent.sock_path(d))
+            return True
+        except OSError:
+            return False
+        finally:
+            s.close()
+
+    def test_the_socket_listens_before_chmod_and_before_the_token_is_written(self):
+        d = _tmp_agent_dir(self)
+        seen = {}
+        real_chmod, real_write = os.chmod, agent.write_token
+
+        def chmod(path, mode, *a, **k):
+            if str(path) == agent.sock_path(d):
+                seen["at_chmod"] = self.probe_connects(d)
+            return real_chmod(path, mode, *a, **k)
+
+        def write(dd):
+            seen["at_token"] = self.probe_connects(d)
+            return real_write(dd)
+        a = agent.Agent(d, _noop_runner)
+        self.addCleanup(a.cleanup)
+        with mock.patch.object(agent.os, "chmod", chmod), mock.patch.object(agent, "write_token", write):
+            a.start()
+        self.assertEqual({"at_chmod": True, "at_token": True}, seen)
+
+    def test_a_second_start_while_the_first_is_bound_but_not_finished_is_refused_and_touches_nothing(self):
+        d = _tmp_agent_dir(self)
+        seen = {}
+        real_chmod = os.chmod
+
+        def chmod(path, mode, *a, **k):
+            if str(path) == agent.sock_path(d) and "err" not in seen:
+                # the first agent has bound its socket and is not done starting
+                before = os.lstat(path).st_ino
+                try:
+                    agent.Agent(d, _noop_runner).start()
+                    seen["err"] = None
+                except agent.AgentError as e:
+                    seen["err"] = e.reason
+                seen["same_inode"] = os.lstat(path).st_ino == before
+                seen["token_exists"] = os.path.lexists(agent.token_path(d))
+            return real_chmod(path, mode, *a, **k)
+        a = agent.Agent(d, _noop_runner)
+        self.addCleanup(a.cleanup)
+        with mock.patch.object(agent.os, "chmod", chmod):
+            a.start()
+        self.assertEqual("already_running", seen["err"])
+        self.assertTrue(seen["same_inode"])
+        self.assertFalse(seen["token_exists"])
+        self.assertEqual(a.token, agent.read_token(d))
+        self.assertTrue(self.probe_connects(d))
+
+    def test_the_lock_alone_refuses_a_second_start_even_when_the_socket_looks_stale(self):
+        h = Harness(self)
+        ino = os.lstat(agent.sock_path(h.dir)).st_ino
+        token = open(agent.token_path(h.dir)).read()
+        # ECONNREFUSED is what a connect sees while the first agent's backlog is full.
+        with mock.patch.object(agent, "unix_connect", side_effect=ConnectionRefusedError("backlog")):
+            with self.assertRaises(agent.AgentError) as cm:
+                agent.Agent(h.dir, _noop_runner).start()
+        self.assertEqual("already_running", cm.exception.reason)
+        self.assertEqual(ino, os.lstat(agent.sock_path(h.dir)).st_ino)
+        self.assertEqual(token, open(agent.token_path(h.dir)).read())
+        self.assertTrue(h.req({"op": "ping"})["ok"])
+
+    def test_the_lock_is_released_when_the_agent_stops_and_the_file_stays(self):
+        d = _tmp_agent_dir(self)
+        a = agent.Agent(d, _noop_runner)
+        a.start()
+        self.assertTrue(agent.agent_process_alive(d))
+        a.cleanup()
+        self.assertFalse(agent.agent_process_alive(d))
+        self.assertTrue(os.path.lexists(agent.lock_path(d)))
+        b = agent.Agent(d, _noop_runner)
+        b.start()
+        self.addCleanup(b.cleanup)
+
+    def test_a_lock_file_that_is_a_symlink_is_refused(self):
+        d = _tmp_agent_dir(self)
+        agent.prepare_dir(d)
+        target = os.path.join(os.path.dirname(d), "elsewhere")
+        open(target, "w").close()
+        os.symlink(target, agent.lock_path(d))
+        with self.assertRaises(OSError):
+            agent.Agent(d, _noop_runner).start()
+        self.assertFalse(os.path.lexists(agent.sock_path(d)))
+
+
+class WindowsLockTests(unittest.TestCase):
+    """msvcrt cannot run here, so these use a fake with the same two calls."""
+
+    class FakeMsvcrt(object):
+        LK_NBLCK, LK_UNLCK = 2, 0
+
+        def __init__(self, fail):
+            self.fail, self.calls = fail, []
+
+        def locking(self, fd, mode, nbytes):
+            self.calls.append((fd, mode, nbytes))
+            if self.fail and mode == self.LK_NBLCK:
+                raise OSError(13, "locked")
+
+    def run_with(self, fail):
+        fake = self.FakeMsvcrt(fail)
+        fd = os.open(os.devnull, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        with mock.patch.object(agent, "IS_WINDOWS", True), mock.patch.dict(sys.modules, {"msvcrt": fake}):
+            got = agent._try_lock(fd)
+            agent._unlock(fd)
+        return got, fake
+
+    def test_a_free_lock_is_taken_without_blocking_and_released(self):
+        got, fake = self.run_with(False)
+        self.assertTrue(got)
+        self.assertEqual([mode for _, mode, _ in fake.calls], [fake.LK_NBLCK, fake.LK_UNLCK])
+
+    def test_a_held_lock_is_reported_not_raised(self):
+        got, _ = self.run_with(True)
+        self.assertFalse(got)
+
+
+@unittest.skipUnless(POSIX, "real AF_UNIX probing")
+class CleanupOwnershipTests(unittest.TestCase):
+    def test_an_instance_that_never_bound_leaves_a_live_agents_files_alone(self):
+        h = Harness(self)
+        ino = os.lstat(agent.sock_path(h.dir)).st_ino
+        orphan = agent.Agent(h.dir, _noop_runner)
+        orphan.cleanup()
+        self.assertEqual(ino, os.lstat(agent.sock_path(h.dir)).st_ino)
+        self.assertEqual(h.token, agent.read_token(h.dir))
+        self.assertTrue(h.req({"op": "ping"})["ok"])
+
+    def test_an_instance_whose_files_were_replaced_removes_neither(self):
+        h = Harness(self)
+        ino = os.lstat(agent.sock_path(h.dir)).st_ino
+        stale = agent.Agent(h.dir, _noop_runner)
+        stale._sock_id = (os.lstat(agent.sock_path(h.dir)).st_dev, ino + 1)  # a different file now
+        stale.token = "0" * 64                                                # a different token
+        stale.cleanup()
+        self.assertEqual(ino, os.lstat(agent.sock_path(h.dir)).st_ino)
+        self.assertEqual(h.token, agent.read_token(h.dir))
+
+    def test_an_instance_removes_its_own_files_and_a_second_cleanup_is_harmless(self):
+        d = _tmp_agent_dir(self)
+        a = agent.Agent(d, _noop_runner)
+        a.start()
+        a.cleanup()
+        a.cleanup()
+        self.assertFalse(os.path.lexists(agent.sock_path(d)))
+        self.assertFalse(os.path.lexists(agent.token_path(d)))
+
+
+@unittest.skipUnless(POSIX, "real AF_UNIX probing")
+class AutoFallbackTests(unittest.TestCase):
+    def setUp(self):
+        self.d = _tmp_agent_dir(self)
+        agent.prepare_dir(self.d)
+        patcher = mock.patch.object(agent, "default_dir", lambda environ=None, windows=None: self.d)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        unavailable = agent.AgentError("agent_unavailable", "connection refused")
+        patcher = mock.patch.object(agent, "call", side_effect=unavailable)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_no_agent_at_all_runs_directly(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(agent.run_client(["list-apps"], auto=True))
+
+    def test_a_stale_lock_file_nobody_holds_still_runs_directly(self):
+        os.close(agent._open_lock_file(self.d))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(agent.run_client(["list-apps"], auto=True))
+
+    def test_a_refusing_socket_held_by_a_live_agent_is_not_a_reason_to_run_directly(self):
+        holder = agent.Agent(self.d, _noop_runner)
+        holder._acquire_instance_lock()
+        self.addCleanup(holder.cleanup)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as cm:
+            agent.run_client(["click-xy", "1", "2"], auto=True)
+        self.assertEqual(1, cm.exception.code)
+        self.assertEqual("agent_busy", json.loads(out.getvalue())["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

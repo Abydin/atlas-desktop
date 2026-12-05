@@ -57,6 +57,7 @@ AF_UNIX = socket.AF_UNIX if NATIVE_UNIX else 1  # 1 is AF_UNIX on Windows too
 SOCK_NAME = "agent.sock"
 TOKEN_NAME = "token"
 LOG_NAME = "agent.log"
+LOCK_NAME = "agent.lock"
 
 MAX_REQUEST = 64 * 1024          # bytes, one JSON line
 MAX_REPLY = 32 * 1024 * 1024
@@ -71,6 +72,8 @@ ACCEPT_POLL = 0.5                # how often the loop wakes to check stop and id
 MAX_UNAUTH = 4                   # connections allowed to be unauthenticated at once; more are dropped
 AGENT_MAX_WAIT = 300.0           # hard cap, seconds, on any wait or timeout reachable through the agent
 MAX_COMMAND_SECONDS = 900.0      # one command is interrupted after this long, whatever it is doing
+LOCK_TRIES = 5                   # the single-instance lock is retried briefly (a client probe holds it for microseconds)
+LOCK_RETRY_WAIT = 0.05
 
 # The CLI's own subcommands, nothing else. `serve` is not here (no recursion)
 # and neither is `setup` (it can change browser settings and asks questions).
@@ -130,6 +133,75 @@ def token_path(d):
 
 def log_path(d):
     return os.path.join(d, LOG_NAME)
+
+
+def lock_path(d):
+    return os.path.join(d, LOCK_NAME)
+
+
+# -- single-instance lock ----------------------------------------------------
+# An advisory lock on a file in the agent directory, held for the life of the
+# process (the kernel drops it when the process dies, however it dies). It is
+# what makes "is an agent alive here" a yes or no: a socket that refuses a
+# connection might be stale or might be a live agent with a full backlog, and
+# only the lock tells them apart. The file is never deleted.
+
+def _try_lock(fd):
+    """Take the exclusive lock without waiting. -> True when taken."""
+    if IS_WINDOWS:
+        import msvcrt
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    import fcntl
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(fd):
+    try:
+        if IS_WINDOWS:
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def _open_lock_file(d):
+    flags = os.O_RDWR | os.O_CREAT
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    return os.open(lock_path(d), flags, 0o600)
+
+
+def agent_process_alive(d=None):
+    """True when a live agent holds the single-instance lock in `d`. False when
+    there is no lock file, or nobody holds it (an agent from before this lock
+    existed cannot be told apart from no agent)."""
+    check_override_dir(d)
+    d = d or default_dir()
+    if not os.path.lexists(lock_path(d)):
+        return False
+    try:
+        fd = _open_lock_file(d)
+    except OSError:
+        return False
+    try:
+        if _try_lock(fd):
+            _unlock(fd)
+            return False
+        return True
+    finally:
+        os.close(fd)
 
 
 # -- AF_UNIX sockets (native where Python has them, Winsock via ctypes where not) --
@@ -709,6 +781,8 @@ class Agent(object):
         self._lock = threading.Lock()
         self._unauth = 0
         self._busy_thread = None  # ident of the thread running a command, else None
+        self._lock_fd = None      # the single-instance lock, held from start() to cleanup()
+        self._sock_id = None      # (st_dev, st_ino) of the socket this instance bound
 
     @property
     def log(self):
@@ -752,12 +826,38 @@ class Agent(object):
             probe.close()
         os.unlink(path)
 
+    def _acquire_instance_lock(self):
+        """Exclusive single-instance lock, taken before anything is bound. A
+        second `serve` stops here with already_running without touching the
+        first one's socket, token or log."""
+        fd = _open_lock_file(self.dir)
+        try:
+            if not IS_WINDOWS:
+                problem = stat_problem(os.fstat(fd), self.uid, want_dir=False)
+                if problem:
+                    raise AgentError("unsafe_dir", "refusing lock file %s: it %s" % (lock_path(self.dir), problem))
+            for i in range(LOCK_TRIES):
+                if _try_lock(fd):
+                    self._lock_fd = fd
+                    return
+                if i + 1 < LOCK_TRIES:
+                    time.sleep(LOCK_RETRY_WAIT)
+            raise AgentError("already_running", "another agent holds %s" % lock_path(self.dir))
+        except BaseException:
+            os.close(fd)
+            raise
+
     def _bind(self):
-        """Bind a fresh socket to the agent socket path. -> the bound socket."""
+        """Bind a fresh socket to the agent socket path and start listening at
+        once, so no other process can ever see it bound but refusing
+        connections. Remembers which file it made. -> the listening socket."""
         srv = unix_socket()
         old = os.umask(0o077) if not IS_WINDOWS else None
         try:
             unix_bind(srv, sock_path(self.dir))
+            st = os.lstat(sock_path(self.dir))
+            self._sock_id = (st.st_dev, st.st_ino)
+            srv.listen(8)
         except BaseException:
             srv.close()
             raise
@@ -767,15 +867,16 @@ class Agent(object):
         return srv
 
     def start(self):
-        """Verify the directory, then BIND FIRST. If the path is taken, the
-        existing socket is probed: a live (or unconfirmable) one means
-        already_running and nothing of ours has been touched; a stale one is
-        replaced. The token is written only after the bind won, and any failure
-        after that removes what we made."""
+        """Verify the directory, take the single-instance lock, then BIND AND
+        LISTEN FIRST. With the lock held no other agent is alive here, so a
+        socket that is in the way is stale (it is still probed, for agents that
+        predate the lock) and is replaced. The token is written only after the
+        bind won, and any failure after that removes only what we made."""
         path = sock_path(self.dir)
         check_socket_path_length(path)
         prepare_dir(self.dir)
         try:
+            self._acquire_instance_lock()
             try:
                 self.srv = self._bind()
             except AgentError:
@@ -788,13 +889,8 @@ class Agent(object):
                     self.srv = self._bind()
                 except OSError as e2:
                     raise AgentError("already_running", "could not bind %s: %s" % (path, e2))
-        except BaseException:
-            self.srv = None
-            raise
-        try:
             if not IS_WINDOWS:
                 os.chmod(path, 0o600)
-            self.srv.listen(8)
             self.srv.settimeout(ACCEPT_POLL)
             self.token = write_token(self.dir)
             self.log  # build the request log now that the directory is verified
@@ -804,16 +900,36 @@ class Agent(object):
             raise
 
     def cleanup(self):
+        """Remove what THIS instance made, and only that: the socket if it is
+        still the file we bound, the token if it still holds our token. An
+        instance that never bound, or that lost its files to a newer one,
+        leaves the live instance's files alone. Safe to call twice."""
         if self.srv is not None:
             try:
                 self.srv.close()
             except OSError:
                 pass
-        for p in (sock_path(self.dir), token_path(self.dir)):
+        sid, self._sock_id = self._sock_id, None
+        if sid is not None:
             try:
-                os.unlink(p)
+                st = os.lstat(sock_path(self.dir))
+                if (st.st_dev, st.st_ino) == sid:
+                    os.unlink(sock_path(self.dir))
             except OSError:
                 pass
+        token = self.token
+        if token:
+            try:
+                with open(token_path(self.dir), "rb") as f:
+                    mine = hmac.compare_digest(f.read(len(token) + 1), token.encode("ascii"))
+                if mine:
+                    os.unlink(token_path(self.dir))
+            except OSError:
+                pass
+        fd, self._lock_fd = self._lock_fd, None
+        if fd is not None:
+            _unlock(fd)
+            os.close(fd)
 
     # serving ----------------------------------------------------------------
 
@@ -1166,13 +1282,21 @@ def run_client(argv, auto=False):
     """Front end for `desktop --via-agent ...`: send argv, mirror the agent's
     stdout, stderr and exit code, and exit. With auto=True and no agent
     running, say so on stderr and return False so the caller runs the command
-    directly. A refusal is never turned into a direct run."""
+    directly. A refusal is never turned into a direct run, and neither is a
+    refused connection while a live agent holds the single-instance lock (a
+    saturated agent also refuses; running directly then could overlap its
+    command). An agent that predates the lock cannot be told from a stale
+    socket, so for that one the old behaviour stands."""
     try:
         code, out, err = call(argv)
     except AgentError as e:
         if auto and e.reason == "agent_unavailable":
-            sys.stderr.write("desktop: no agent running, running directly (%s)\n" % e.message)
-            return False
+            if agent_process_alive():
+                e = AgentError("agent_busy", "an agent is running but did not accept the connection (busy); "
+                                             "not running directly, try again shortly")
+            else:
+                sys.stderr.write("desktop: no agent running, running directly (%s)\n" % e.message)
+                return False
         sys.stdout.write(json.dumps(e.as_dict()) + "\n")
         sys.exit(1)
     sys.stdout.write(out)
